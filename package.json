@@ -1,0 +1,34 @@
+{
+  "name": "deepdev-restaurant-software-back-end",
+  "version": "0.1.0",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "Gonzalo Agustín Panero · DeepDev Studio <contact@deepdevstudio.com> (https://www.deepdev.com.ar/)",
+  "license": "Copyright (c) 2026 Gonzalo Agustín Panero · DeepDev Studio. Todos los derechos reservados. Este software y su código fuente son propiedad exclusiva del titular. Queda prohibida su copia, modificación, distribución, sublicencia o uso, total o parcial, sin autorización previa y por escrito del titular. Contacto: contact@deepdevstudio.com",
+  "description": "Backend del software integral para restaurantes · DeepDev Studio",
+  "private": "true",
+  "type": "commonjs",
+  "dependencies": {
+    "@getbrevo/brevo": "^6.2.0",
+    "axios": "^1.21.1",
+    "body-parser": "^2.4.0",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.6",
+    "csv-parser": "^3.2.1",
+    "dotenv": "^17.4.2",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
+    "firebase": "^12.19.0",
+    "firebase-admin": "^13.10.0",
+    "helmet": "^8.3.0",
+    "mongodb": "^7.9.1",
+    "mongoose": "^9.13.1",
+    "multer": "^2.5.0",
+    "nodemailer": "^7.0.13",
+    "stripe": "^23.2.0",
+    "zod": "^4.6.7"
+  }
+}

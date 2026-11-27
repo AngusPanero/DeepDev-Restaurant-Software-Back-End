@@ -1,0 +1,120 @@
+require("dotenv").config()
+
+// ─── Variables obligatorias ───────────────────────────────────────────────────
+// Se validan ANTES de cargar cualquier router: firebase.js y Mongo las usan al
+// importarse. Si falta una, el servidor no arranca y dice cuál (nunca su valor).
+const REQUIRED_ENV = [
+    "PORT",
+    "FRONT_END",
+    "FIREBASE_PROJECT_ID",
+    "FIREBASE_PRIVATE_KEY",
+    "FIREBASE_CLIENT_EMAIL",
+    "FIREBASE_API_KEY",
+    "MONGO_URI",
+    "ADMIN_SIGN_PEPPER",
+    "ADMIN_SIGN_PIN_HASH",
+]
+const missingEnv = REQUIRED_ENV.filter((key) => !String(process.env[key] || "").trim())
+if (missingEnv.length) {
+    console.error(`Faltan variables de entorno: ${missingEnv.join(", ")} 🔴`)
+    process.exit(1)
+}
+
+const express = require("express")
+const cors = require("cors")
+const helmet = require("helmet")
+const cookieParser = require("cookie-parser")
+const dbConnection = require("./config/mongoose")
+const authRouter = require("./routes/authRouter")
+const contactRouter = require("./routes/contactRouter")
+const firebaseRouter = require("./routes/firebaseRouter")
+const superAdminRouter = require("./routes/superAdminRouter")
+const { statusRoute, maintenanceGuard } = require("./middleware/maintenance")
+
+const app = express()
+const PORT = process.env.PORT
+const esProduccion = process.env.NODE_ENV === "production"
+
+app.set("trust proxy", 1) // Render pone la IP real en req.ip (detrás de Cloudflare se usa cf-connecting-ip)
+
+dbConnection()
+
+const cleanOrigin = (value) =>
+    String(value || "").trim().replace(/^(["'])(.*)\1$/, "$2").trim().replace(/\/+$/, "")
+
+const withAndWithoutWww = (origin) => {
+    try {
+        const url = new URL(origin)
+        const host = url.hostname.startsWith("www.") ? url.hostname.slice(4) : `www.${url.hostname}`
+        return [origin, `${url.protocol}//${host}${url.port ? `:${url.port}` : ""}`]
+    } catch {
+        return [origin]
+    }
+}
+
+const ALLOWED_ORIGINS = [...new Set([
+    cleanOrigin(process.env.API_BACKEND_URL),
+    cleanOrigin(process.env.BACKEND_RENDER_URL),
+    ...withAndWithoutWww(cleanOrigin(process.env.FRONT_END)),
+    cleanOrigin(process.env.FRONT_END_WWW),
+    // localhost solo fuera de producción
+    esProduccion ? "" : cleanOrigin(process.env.LOCAL_HOST),
+].filter((origin) => /^https?:\/\/[^/\s]+$/.test(origin)))]
+
+console.log("🌐 CORS habilitado para:", ALLOWED_ORIGINS.join(" · ") || "(ninguno: revisá FRONT_END)")
+
+// ─── Encabezados de seguridad ─────────────────────────────────────────────────
+// Saca X-Powered-By y agrega HSTS, nosniff, frameguard, etc. Es una API JSON:
+// no sirve HTML, así que la configuración por defecto alcanza.
+app.use(helmet())
+
+app.use(cors({
+    origin: ALLOWED_ORIGINS,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
+    credentials: true,
+    allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"]
+}))
+
+// TODO (Angus): cuando sumemos los webhooks de Stripe / Mercado Pago, su ruta va
+// ACÁ, antes de express.json(), con express.raw(): la firma se verifica sobre el body crudo.
+
+// Express 5 ya trae el parser de JSON: body-parser no hace falta.
+app.use(express.json({ limit: "100kb" }))
+app.use(cookieParser())
+
+// Health check de Render (Settings → Health Check Path: /api/status)
+app.get("/api/status", statusRoute)
+app.use(maintenanceGuard)
+
+app.use(authRouter)
+app.use(contactRouter)
+app.use(firebaseRouter)
+app.use(superAdminRouter)
+
+app.use((req, res) => {
+    res.status(404).json({ code: "NOT_FOUND" })
+})
+
+// ─── Errores ──────────────────────────────────────────────────────────────────
+// Al cliente: siempre un código genérico, sin stack ni detalles de Mongo.
+// En los logs: el error completo (sin el body, que puede traer contraseñas o PINs).
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+    if (err?.type === "entity.too.large") {
+        return res.status(413).json({ code: "PAYLOAD_TOO_LARGE" })
+    }
+    if (err?.type === "entity.parse.failed") {
+        return res.status(400).json({ code: "INVALID_JSON" })
+    }
+    console.error(`Error no controlado 🔴 ${req.method} ${req.originalUrl}`, err)
+    if (res.headersSent) return
+    return res.status(500).json({ code: "INTERNAL_ERROR" })
+})
+
+process.on("unhandledRejection", (reason) => {
+    console.error("Promesa rechazada sin manejar 🔴", reason)
+})
+
+app.listen(PORT, "0.0.0.0", () => {
+    console.log(`Server listening🟢`)
+})
