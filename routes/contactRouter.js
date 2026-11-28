@@ -46,12 +46,26 @@ const transporter = nodemailer.createTransport({
     socketTimeout: 20000,
 })
 
-// Se verifica una sola vez al arrancar: si falla, se ve en los logs de inicio
+// Estado real del SMTP (lo usa el monitoreo del superadmin). Se verifica al
+// arrancar y, como mucho, una vez cada 5 minutos cuando alguien lo consulta.
+// Solo se guarda el código del error (EAUTH, ETIMEDOUT...), nunca credenciales.
+const MAIL_CHECK_MS = 5 * 60 * 1000
+const mailState = { ok: null, code: null, at: 0 }
+async function checkMail(force = false) {
+    if (!force && mailState.at && Date.now() - mailState.at < MAIL_CHECK_MS) return { ok: mailState.ok === true, code: mailState.code }
+    try {
+        await transporter.verify()
+        Object.assign(mailState, { ok: true, code: null, at: Date.now() })
+    } catch (err) {
+        Object.assign(mailState, { ok: false, code: String(err?.code || "ERROR").slice(0, 20), at: Date.now() })
+    }
+    return { ok: mailState.ok === true, code: mailState.code }
+}
+
 if (process.env.NODE_ENV !== "test") {
-    transporter
-        .verify()
-        .then(() => console.log("✅ [mail] SMTP listo"))
-        .catch((err) => console.error("❌ [mail] SMTP verify falló:", err?.code, err?.message))
+    checkMail(true).then((st) => (st.ok
+        ? console.log("✅ [mail] SMTP listo")
+        : console.error("❌ [mail] SMTP verify falló:", st.code)))
 }
 
 // Nombre que ve quien recibe, al lado del asunto. La dirección tiene que ser
@@ -275,9 +289,10 @@ async function claimMailSlot(type, email) {
 }
 
 // Firebase limita cuántos links se generan por email en poco tiempo
+// (RESET_PASSWORD_EXCEED_LIMIT llega como auth/internal-error: el código no alcanza, hay que leer el mensaje)
 const isFirebaseLimit = (error) =>
     error?.code === "auth/too-many-requests" ||
-    String(error?.message || "").includes("TOO_MANY_ATTEMPTS_TRY_LATER")
+    /TOO_MANY_ATTEMPTS_TRY_LATER|RESET_PASSWORD_EXCEED_LIMIT|EXCEED_LIMIT/.test(String(error?.message || ""))
 
 // El link lo genera Firebase (Admin SDK). Si FRONT_END no está en "Dominios
 // autorizados" de Firebase, se genera sin redirección para no dejar al usuario sin mail.
@@ -424,6 +439,47 @@ async function sendPasswordResetEmail(email, language) {
     const lang = pickLanguage(language)
     const link = await passwordResetLink(email)
     await transporter.sendMail({ from: FROM(), to: email, ...buildActionMail(RESET_TEXTS[lang], link, lang) })
+    return { sent: true }
+}
+
+/* ═════════════════════════════════════════════════════════════════════════════
+   AVISO DE INGRESO DEL SUPERADMIN (lo usa authRouter en cada login de DeepDev)
+   Si el ingreso no fue suyo, se entera al instante. Máximo 1 por minuto.
+   ═════════════════════════════════════════════════════════════════════════════ */
+const oneLine = (value, max) => String(value || "").replace(/[\u0000-\u001F\u007F]/g, " ").slice(0, max).trim()
+
+async function sendSuperadminLoginAlert(email, { ip, userAgent, country } = {}) {
+    if (!email) return { sent: false }
+    if (!(await claimMailSlot("login-alert", email))) return { sent: false, cooldown: true }
+
+    const when = new Intl.DateTimeFormat("es-ES", { dateStyle: "long", timeStyle: "short", timeZone: "Europe/Madrid" }).format(new Date())
+    const rows = [
+        ["Cuándo", `${when} (hora de Madrid)`],
+        ["IP", oneLine(ip, 64) || "desconocida"],
+        ["País", oneLine(country, 8) || "desconocido"],
+        ["Navegador", oneLine(userAgent, 160) || "desconocido"],
+    ]
+    const body = `
+    <tr><td class="dd-pad dd-h1" style="padding:40px 44px 8px;">
+      ${label("01", "Seguridad")}
+      ${title("Nuevo ingreso al panel superadmin")}
+    </td></tr>
+    <tr><td class="dd-pad" style="padding:24px 44px 8px;">
+      ${rows.map(([k, v]) => paragraph(`<span style="color:${C.faint};">${escapeHtml(k)}:</span> ${escapeHtml(v)}`)).join("")}
+    </td></tr>
+    <tr><td class="dd-pad" style="padding:8px 44px 32px;">
+      ${paragraph(escapeHtml("Si no fuiste vos: cambiá la contraseña y las dos claves con los scripts del servidor y revocá las sesiones con makeAdmin.js."), C.muted)}
+    </td></tr>`
+    const subject = "Nuevo ingreso al panel superadmin — DeepDev"
+    const text = ["Nuevo ingreso al panel superadmin", "", ...rows.map(([k, v]) => `${k}: ${v}`), "", "Si no fuiste vos: cambiá la contraseña y las claves desde el servidor."].join("\n")
+
+    await transporter.sendMail({
+        from: FROM(),
+        to: email,
+        subject,
+        html: layout({ lang: "es", docTitle: subject, preheader: "Ingreso a tu cuenta de DeepDev", body, footNote: escapeHtml("Aviso automático de seguridad.") }),
+        text,
+    })
     return { sent: true }
 }
 
@@ -665,5 +721,7 @@ module.exports = contactRouter
 // Se cuelga del router (que sigue siendo una función) para que app.use() lo acepte
 module.exports.sendVerificationEmail = sendVerificationEmail
 module.exports.sendPasswordResetEmail = sendPasswordResetEmail
+module.exports.sendSuperadminLoginAlert = sendSuperadminLoginAlert
+module.exports.checkMail = checkMail
 module.exports.isFirebaseLimit = isFirebaseLimit
 module.exports.pickLanguage = pickLanguage

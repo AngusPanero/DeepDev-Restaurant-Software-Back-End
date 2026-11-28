@@ -13,10 +13,23 @@ const REQUIRED_ENV = [
     "MONGO_URI",
     "ADMIN_SIGN_PEPPER",
     "ADMIN_SIGN_PIN_HASH",
+    "ADMIN_ACCESS_PIN_HASH",
+    "CURRENCY",
 ]
 const missingEnv = REQUIRED_ENV.filter((key) => !String(process.env[key] || "").trim())
 if (missingEnv.length) {
     console.error(`Faltan variables de entorno: ${missingEnv.join(", ")} 🔴`)
+    process.exit(1)
+}
+// Moneda de la instalación: una sola, fija, y los precios se calculan en el back con ella
+if (!["EUR", "CHF", "ARS"].includes(String(process.env.CURRENCY).trim().toUpperCase())) {
+    console.error("CURRENCY tiene que ser EUR, CHF o ARS 🔴")
+    process.exit(1)
+}
+// Las dos claves del superadmin tienen que ser distintas (distinto hash no alcanza:
+// cada hash lleva su sal; esto solo frena pegar la misma variable dos veces)
+if (String(process.env.ADMIN_SIGN_PIN_HASH).trim() === String(process.env.ADMIN_ACCESS_PIN_HASH).trim()) {
+    console.error("ADMIN_ACCESS_PIN_HASH y ADMIN_SIGN_PIN_HASH no pueden ser iguales 🔴")
     process.exit(1)
 }
 
@@ -29,6 +42,7 @@ const authRouter = require("./routes/authRouter")
 const contactRouter = require("./routes/contactRouter")
 const firebaseRouter = require("./routes/firebaseRouter")
 const superAdminRouter = require("./routes/superAdminRouter")
+const adminRouter = require("./routes/adminRouter")
 const { statusRoute, maintenanceGuard } = require("./middleware/maintenance")
 
 const app = express()
@@ -90,6 +104,7 @@ app.use(authRouter)
 app.use(contactRouter)
 app.use(firebaseRouter)
 app.use(superAdminRouter)
+app.use(adminRouter)
 
 app.use((req, res) => {
     res.status(404).json({ code: "NOT_FOUND" })

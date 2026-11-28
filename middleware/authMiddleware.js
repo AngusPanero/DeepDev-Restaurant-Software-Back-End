@@ -93,11 +93,11 @@ verifyToken.requireRole = (...allowed) => {
         const tenantId = req.tenant?.tenantId;
         if (!tenantId) return res.status(403).json({ code: "FORBIDDEN" });
 
-        // Restaurante suspendido (falta de pago) o borrado: afuera. Se chequea acá
-        // y no solo en /login porque un token se puede pedir directo a Firebase.
+        // Restaurante desactivado por el superadmin o inexistente: afuera. Se chequea
+        // acá y no solo en /login porque un token se puede pedir directo a Firebase.
         try {
             const status = await tenantStatus(tenantId);
-            if (status === "suspended") return res.status(403).json({ code: "TENANT_SUSPENDED" });
+            if (status === "disabled") return res.status(403).json({ code: "RESTAURANT_DISABLED" });
             if (status !== "active") return res.status(403).json({ code: "FORBIDDEN" });
         } catch (error) {
             // Sin base de datos no se puede saber: se corta (fail closed)
@@ -109,7 +109,7 @@ verifyToken.requireRole = (...allowed) => {
 };
 
 // ─── Estado del restaurante, con caché corta ─────────────────────────────────
-// Evita una consulta a Mongo por pedido. Cuando el superadmin suspende, borra
+// Evita una consulta a Mongo por pedido. Cuando el superadmin desactiva, borra
 // la entrada (forgetTenant) y además revoca las sesiones de sus cuentas; con
 // varias instancias de Render, las otras se enteran en 30 s como máximo.
 const TENANT_CACHE_MS  = 30 * 1000;

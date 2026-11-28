@@ -1,0 +1,618 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// Panel del DUEÑO del restaurante (rol "admin"). Front: /admin (AdminDashboard).
+//
+// Todas las rutas:  verifyToken → requireRole("admin") → loadOwner
+//   - verifyToken: token verificado con checkRevoked; uid, rol y restaurante
+//     salen SIEMPRE del token, nunca del body, query o params.
+//   - requireRole("admin"): además corta si el restaurante está desactivado.
+//   - loadOwner: el token tiene que corresponder al dueño activo en la base
+//     (si el superadmin lo dio de baja, no entra aunque el token siga vivo).
+// Lo sensible (locales, impresoras, personal) lleva la clave de firma del dueño
+// (ownerSign): su signPin con bloqueo atómico (5 fallos → 423 por 15 min).
+// Todo se busca con { _id, tenantId }: lo de otro restaurante da 404.
+// ─────────────────────────────────────────────────────────────────────────────
+const express = require("express")
+const crypto = require("crypto")
+const { z } = require("zod")
+const adminRouter = express.Router()
+
+const auth = require("../config/firebase")
+const Tenant = require("../models/TenantSchema")
+const Branch = require("../models/BranchSchema")
+const Employee = require("../models/EmployeeSchema")
+const Printer = require("../models/PrinterSchema")
+const { ROLES_WITH_ACCOUNT } = Employee
+const { LANGUAGES, isValidTimeZone } = Branch
+const { STATIONS, MAX_PER_BRANCH } = Printer
+const { serverCurrency } = Tenant
+
+const verifyToken = require("../middleware/authMiddleware")
+const { audit } = require("../middleware/requireSignature")
+const { hashPin, verifyPinHash, isWeakPin, EMPLOYEE_PIN_REGEX } = require("../utils/signPin")
+const { sendPasswordResetEmail, pickLanguage } = require("./contactRouter")
+
+const esProduccion = process.env.NODE_ENV === "production"
+const OBJECT_ID = /^[a-f0-9]{24}$/i
+const MAX_PIN_ATTEMPTS = 5
+const PIN_LOCK_MS = 15 * 60 * 1000
+const FRESH_LOGIN_MS = 10 * 60 * 1000 // primera clave: solo con un login de hace menos de 10 min
+const MAIL_LANG_BY_COUNTRY = { ES: "es-ES", CH: "de-CH", AR: "es-AR" }
+// Qué módulo hace falta para cada rol de personal
+const MODULE_FOR_ROLE = { camarero: "sala", cocina: "cocina", barra: "cocina", repartidor: "delivery", encargado: null }
+const STAFF_ROLES = ["encargado", "camarero", "cocina", "barra", "repartidor"]
+
+// ─── Guardas ──────────────────────────────────────────────────────────────────
+async function loadOwner(req, res, next) {
+    try {
+        const tenantId = req.tenant.tenantId
+        const [owner, tenant] = await Promise.all([
+            Employee.findOne({ tenantId, firebaseUid: req.user.uid, role: "admin", active: true })
+                .select("_id name +signPinHash pinLockedUntil").lean(),
+            Tenant.findOne({ _id: tenantId, status: "active" })
+                .select("name country product modules maxBranches branchCount status").lean(),
+        ])
+        if (!owner || !tenant) return res.status(403).json({ code: "FORBIDDEN" })
+        req.owner = { empId: owner._id, name: owner.name, hasPin: !!owner.signPinHash, pinLockedUntil: owner.pinLockedUntil }
+        req.restaurant = tenant
+        // Para la auditoría (requireSignature.audit lee freshAdmin)
+        req.freshAdmin = { uid: req.user.uid, email: req.user.email || null }
+        next()
+    } catch (error) {
+        console.error("loadOwner 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+}
+const ownerGuards = [verifyToken, verifyToken.requireRole("admin"), loadOwner]
+
+// Clave de firma del dueño. Reserva el intento ANTES de verificar (scrypt es
+// caro y los pedidos pueden venir en paralelo): el sexto pedido simultáneo ya
+// no llega a comparar. Devuelve null si está bien, o la respuesta de error.
+async function checkOwnerPin(req, res, pin, section) {
+    const empId = req.owner.empId
+    const now = new Date()
+    // Bloqueo vencido: se limpia
+    await Employee.updateOne({ _id: empId, pinLockedUntil: { $ne: null, $lte: now } }, { $set: { pinFailedCount: 0, pinLockedUntil: null } })
+
+    const slot = await Employee.findOneAndUpdate(
+        { _id: empId, active: true, pinFailedCount: { $lt: MAX_PIN_ATTEMPTS }, $or: [{ pinLockedUntil: null }, { pinLockedUntil: { $lte: now } }] },
+        { $inc: { pinFailedCount: 1 } },
+        { returnDocument: "after" }
+    ).select("+signPinHash pinFailedCount").lean()
+
+    if (!slot) {
+        const cur = await Employee.findById(empId).select("pinLockedUntil").lean()
+        const left = cur?.pinLockedUntil ? Math.max(1, Math.ceil((new Date(cur.pinLockedUntil) - now) / 60000)) : 15
+        await audit(req, section, "locked")
+        return res.status(423).json({ code: "PIN_LOCKED", retryAfterMinutes: left })
+    }
+    if (!slot.signPinHash) {
+        await Employee.updateOne({ _id: empId, pinFailedCount: { $gt: 0 } }, { $inc: { pinFailedCount: -1 } })
+        return res.status(409).json({ code: "PIN_NOT_SET" })
+    }
+
+    const ok = await verifyPinHash(typeof pin === "string" ? pin : "", slot.signPinHash, EMPLOYEE_PIN_REGEX)
+    if (ok) {
+        await Employee.updateOne({ _id: empId }, { $set: { pinFailedCount: 0, pinLockedUntil: null } })
+        return null
+    }
+    await audit(req, section, "bad_pin")
+    if (slot.pinFailedCount >= MAX_PIN_ATTEMPTS) {
+        await Employee.updateOne({ _id: empId }, { $set: { pinLockedUntil: new Date(Date.now() + PIN_LOCK_MS) } })
+        return res.status(423).json({ code: "PIN_LOCKED", retryAfterMinutes: PIN_LOCK_MS / 60000 })
+    }
+    return res.status(401).json({ code: "PIN_INVALID", remaining: MAX_PIN_ATTEMPTS - slot.pinFailedCount })
+}
+
+// Middleware: lee req.body.pin, lo borra del body y lo verifica
+const ownerSign = (section) => async (req, res, next) => {
+    const pin = req.body?.pin
+    if (req.body) delete req.body.pin
+    try {
+        const error = await checkOwnerPin(req, res, pin, section)
+        if (error) return
+        next()
+    } catch (err) {
+        console.error("ownerSign 🔴", err?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+}
+
+const validId = (param) => (req, res, next) =>
+    OBJECT_ID.test(String(req.params[param] || "")) ? next() : res.status(404).json({ code: "NOT_FOUND" })
+
+// ─── Esquemas ─────────────────────────────────────────────────────────────────
+const line = (min, max) =>
+    z.string().trim().min(min).max(max).refine((v) => !/[\u0000-\u001F\u007F]/.test(v), "Caracteres inválidos")
+const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/
+const YMD = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/
+const objectId = z.string().regex(OBJECT_ID, "ID inválido")
+const pinField = z.string().regex(EMPLOYEE_PIN_REGEX, "La clave tiene 4 a 6 dígitos")
+const emailField = z.string().trim().toLowerCase().max(254).regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, "Email inválido")
+
+const addressSchema = z.strictObject({ street: line(2, 160), city: line(2, 80), postalCode: line(2, 16).optional() })
+const branchCreateSchema = z.strictObject({
+    name: line(2, 120),
+    address: addressSchema,
+    timezone: z.string().max(64).refine(isValidTimeZone, "Zona horaria inválida"),
+    languages: z.array(z.enum(LANGUAGES)).min(1).max(LANGUAGES.length).optional(),
+})
+const slotSchema = z.strictObject({
+    channel: z.enum(["pickup", "delivery"]),
+    day: z.number().int().min(0).max(6),
+    open: z.string().regex(HHMM),
+    close: z.string().regex(HHMM),
+}).refine((s) => s.open !== s.close, "Apertura y cierre iguales")
+const specialDaySchema = z.strictObject({
+    date: z.string().regex(YMD),
+    closed: z.boolean(),
+    open: z.string().regex(HHMM).nullable().optional(),
+    close: z.string().regex(HHMM).nullable().optional(),
+    note: line(1, 120).nullable().optional(),
+}).refine((d) => d.closed || (!!d.open && !!d.close && d.open !== d.close), "Horario del día especial incompleto")
+const branchPatchSchema = z.strictObject({
+    name: line(2, 120).optional(),
+    address: addressSchema.optional(),
+    timezone: z.string().max(64).refine(isValidTimeZone, "Zona horaria inválida").optional(),
+    languages: z.array(z.enum(LANGUAGES)).min(1).max(LANGUAGES.length).optional(),
+    physicallyClosed: z.boolean().optional(),
+    ordering: z.strictObject({
+        enabled: z.boolean().optional(),
+        slots: z.array(slotSchema).max(42).optional(),
+        specialDays: z.array(specialDaySchema).max(120).optional(),
+        lastOrderMinutes: z.number().int().min(0).max(180).optional(),
+        maxOrdersPer15Min: z.number().int().min(1).max(500).nullable().optional(),
+    }).optional(),
+}).refine((v) => Object.keys(v).length > 0, "Sin cambios")
+
+const printerCreateSchema = z.strictObject({ name: line(2, 60), station: z.enum(STATIONS).optional() })
+const printerPatchSchema = z.strictObject({ name: line(2, 60).optional(), station: z.enum(STATIONS).optional() })
+    .refine((v) => Object.keys(v).length > 0, "Sin cambios")
+
+const employeeCreateSchema = z.strictObject({
+    name: line(2, 80),
+    role: z.enum(STAFF_ROLES), // el dueño nunca crea otro admin
+    branchIds: z.array(objectId).min(1).max(20),
+    email: emailField.optional(),
+    signPin: pinField,
+}).refine((v) => !ROLES_WITH_ACCOUNT.includes(v.role) || !!v.email, { message: "Este rol necesita mail", path: ["email"] })
+const employeePatchSchema = z.strictObject({ name: line(2, 80).optional(), branchIds: z.array(objectId).min(1).max(20).optional() })
+    .refine((v) => Object.keys(v).length > 0, "Sin cambios")
+
+const badRequest = (res, error) =>
+    res.status(400).json({
+        code: "VALIDATION_ERROR",
+        fields: error.issues.slice(0, 10).map((i) => ({ path: i.path.join("."), message: i.message })),
+    })
+const unique = (list) => [...new Set(list)]
+const hasModule = (req, m) => !m || req.restaurant.modules?.includes(m)
+
+// Base pública de la API para la URL de Server Direct Print (https obligatorio)
+const publicApiBase = () => {
+    const base = String(process.env.PUBLIC_API_URL || process.env.BACKEND_RENDER_URL || "").trim().replace(/\/$/, "")
+    return /^https:\/\//.test(base) ? base : null
+}
+// Clave nueva de impresora: 256 bits al azar; se guarda solo el SHA-256
+const newPrinterKey = () => {
+    const key = crypto.randomBytes(32).toString("base64url")
+    return { key, keyHash: crypto.createHash("sha256").update(key).digest("hex"), keyPrefix: key.slice(0, 6) }
+}
+const sdpUrl = (printerId, key) => `${publicApiBase()}/sdp/${printerId}/${key}`
+
+// Locales del restaurante que existen y están activos (nunca de otro restaurante)
+async function ownBranchIds(req, ids) {
+    const wanted = unique(ids)
+    const found = await Branch.find({ _id: { $in: wanted }, tenantId: req.tenant.tenantId, status: "active" }).select("_id").lean()
+    return found.length === wanted.length ? wanted : null
+}
+
+const ownerMailLang = (req) => pickLanguage(MAIL_LANG_BY_COUNTRY[req.restaurant.country])
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  Resumen
+// ═════════════════════════════════════════════════════════════════════════════
+adminRouter.get("/admin/overview", ...ownerGuards, async (req, res) => {
+    try {
+        const tenantId = req.tenant.tenantId
+        const [branches, printers, employees] = await Promise.all([
+            Branch.find({ tenantId }).select("name address timezone languages physicallyClosed ordering status").sort({ createdAt: 1 }).limit(40).lean(),
+            Printer.find({ tenantId }).select("branchId name station model keyPrefix status lastSeenAt lastJobAt failedJobs").sort({ createdAt: 1 }).limit(200).lean(),
+            Employee.find({ tenantId }).select("name role branchIds active pinLockedUntil pinUpdatedAt").sort({ role: 1, name: 1 }).limit(500).lean(),
+        ])
+        const r = req.restaurant
+        res.set("Cache-Control", "no-store")
+        return res.status(200).json({
+            currency: serverCurrency(),
+            limits: { printersPerBranch: MAX_PER_BRANCH },
+            restaurant: { name: r.name, country: r.country, product: r.product, modules: r.modules, maxBranches: r.maxBranches, branchCount: r.branchCount },
+            owner: {
+                name: req.owner.name,
+                hasPin: req.owner.hasPin,
+                pinLocked: !!(req.owner.pinLockedUntil && new Date(req.owner.pinLockedUntil) > new Date()),
+            },
+            branches: branches.map((b) => ({
+                id: String(b._id), name: b.name, address: b.address, timezone: b.timezone, languages: b.languages,
+                physicallyClosed: b.physicallyClosed, status: b.status,
+                ordering: {
+                    enabled: b.ordering?.enabled === true, slots: b.ordering?.slots || [], specialDays: b.ordering?.specialDays || [],
+                    lastOrderMinutes: b.ordering?.lastOrderMinutes ?? 30, maxOrdersPer15Min: b.ordering?.maxOrdersPer15Min ?? null,
+                    pausedUntil: b.ordering?.pausedUntil || null, pauseReason: b.ordering?.pauseReason || null,
+                },
+            })),
+            printers: printers.map((p) => ({
+                id: String(p._id), branchId: String(p.branchId), name: p.name, station: p.station, model: p.model,
+                keyPrefix: p.keyPrefix, status: p.status, lastSeenAt: p.lastSeenAt, lastJobAt: p.lastJobAt, failedJobs: p.failedJobs,
+            })),
+            employees: employees.filter((e) => e.role !== "admin").map((e) => ({
+                id: String(e._id), name: e.name, role: e.role, branchIds: (e.branchIds || []).map(String), active: e.active,
+                pinLocked: !!(e.pinLockedUntil && new Date(e.pinLockedUntil) > new Date()),
+            })),
+        })
+    } catch (error) {
+        console.error("Admin overview 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  Clave de firma del dueño
+// ═════════════════════════════════════════════════════════════════════════════
+// Primera vez: solo con un login reciente (si alguien encuentra la sesión abierta
+// horas después, no puede poner su propia clave). Después: con la clave actual.
+adminRouter.post("/admin/sign-pin", ...ownerGuards, async (req, res) => {
+    const parsed = z.strictObject({ newPin: pinField, currentPin: z.string().max(6).optional() }).safeParse(req.body)
+    if (!parsed.success) return badRequest(res, parsed.error)
+    const { newPin, currentPin } = parsed.data
+    if (isWeakPin(newPin)) return res.status(400).json({ code: "WEAK_PIN" })
+
+    try {
+        if (req.owner.hasPin) {
+            const error = await checkOwnerPin(req, res, currentPin, "clave-dueno")
+            if (error) return
+        } else {
+            const authTime = Number(req.user.auth_time || 0) * 1000
+            if (!authTime || Date.now() - authTime > FRESH_LOGIN_MS) return res.status(401).json({ code: "REAUTH_REQUIRED" })
+        }
+        const signPinHash = await hashPin(newPin, EMPLOYEE_PIN_REGEX)
+        await Employee.updateOne({ _id: req.owner.empId }, { $set: { signPinHash, pinUpdatedAt: new Date(), pinFailedCount: 0, pinLockedUntil: null } })
+        await audit(req, "clave-dueno", "ok", req.owner.hasPin ? "cambio de clave de firma" : "clave de firma creada")
+        return res.status(200).json({ ok: true })
+    } catch (error) {
+        console.error("Admin sign-pin 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  Locales
+// ═════════════════════════════════════════════════════════════════════════════
+// Alta: reserva el lugar en la misma operación (branchCount < maxBranches)
+adminRouter.post("/admin/branches", ...ownerGuards, ownerSign("locales"), async (req, res) => {
+    const parsed = branchCreateSchema.safeParse(req.body)
+    if (!parsed.success) return badRequest(res, parsed.error)
+    const b = parsed.data
+    const tenantId = req.tenant.tenantId
+
+    const slot = await Tenant.reserveBranchSlot(tenantId)
+    if (!slot) return res.status(409).json({ code: "BRANCH_LIMIT", maxBranches: req.restaurant.maxBranches })
+
+    try {
+        const languages = unique(b.languages || ["es"])
+        const branch = await Branch.create({
+            tenantId, name: b.name,
+            address: { street: b.address.street, city: b.address.city, postalCode: b.address.postalCode || null, country: req.restaurant.country },
+            timezone: b.timezone, languages, defaultLanguage: languages[0],
+        })
+        await audit(req, "locales", "ok", `nuevo local ${branch._id}`)
+        return res.status(201).json({ branchId: String(branch._id) })
+    } catch (error) {
+        await Tenant.releaseBranchSlot(tenantId).catch(() => {})
+        if (error?.code === 11000) return res.status(409).json({ code: "BRANCH_NAME_IN_USE" })
+        if (error?.name === "ValidationError") return res.status(400).json({ code: "VALIDATION_ERROR" })
+        console.error("Admin create branch 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// Datos, idiomas y pedidos online. Sin clave: no da acceso a nada nuevo.
+adminRouter.patch("/admin/branches/:branchId", ...ownerGuards, validId("branchId"), async (req, res) => {
+    const parsed = branchPatchSchema.safeParse(req.body)
+    if (!parsed.success) return badRequest(res, parsed.error)
+    const d = parsed.data
+    if (d.ordering?.enabled === true && !hasModule(req, "pedidos_online")) return res.status(409).json({ code: "MODULE_REQUIRED", module: "pedidos_online" })
+
+    // Arma el $set a mano: nunca se pasa el body a Mongo
+    const set = {}
+    if (d.name) set.name = d.name
+    if (d.address) Object.assign(set, { "address.street": d.address.street, "address.city": d.address.city, "address.postalCode": d.address.postalCode || null })
+    if (d.timezone) set.timezone = d.timezone
+    if (d.languages) { const l = unique(d.languages); set.languages = l; set.defaultLanguage = l[0] }
+    if (d.physicallyClosed !== undefined) set.physicallyClosed = d.physicallyClosed
+    if (d.ordering) for (const [k, v] of Object.entries(d.ordering)) if (v !== undefined) set[`ordering.${k}`] = v
+
+    try {
+        const branch = await Branch.findOneAndUpdate(
+            { _id: req.params.branchId, tenantId: req.tenant.tenantId },
+            { $set: set },
+            { runValidators: true, returnDocument: "after" }
+        ).select("_id").lean()
+        if (!branch) return res.status(404).json({ code: "NOT_FOUND" })
+        await audit(req, "locales", "ok", `edición local ${branch._id}: ${Object.keys(set).map((k) => k.split(".")[0]).filter((k, i, a) => a.indexOf(k) === i).join(", ")}`)
+        return res.status(200).json({ ok: true })
+    } catch (error) {
+        if (error?.code === 11000) return res.status(409).json({ code: "BRANCH_NAME_IN_USE" })
+        if (error?.name === "ValidationError" || error?.name === "CastError") return res.status(400).json({ code: "VALIDATION_ERROR" })
+        console.error("Admin patch branch 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// Pausar o reanudar los pedidos online de un local (acción rápida, sin clave)
+adminRouter.post("/admin/branches/:branchId/pause", ...ownerGuards, validId("branchId"), async (req, res) => {
+    const parsed = z.strictObject({ minutes: z.number().int().min(0).max(240), reason: line(2, 160).optional() }).safeParse(req.body)
+    if (!parsed.success) return badRequest(res, parsed.error)
+    if (!hasModule(req, "pedidos_online")) return res.status(409).json({ code: "MODULE_REQUIRED", module: "pedidos_online" })
+    const { minutes, reason } = parsed.data
+    const pausedUntil = minutes ? new Date(Date.now() + minutes * 60000) : null
+    try {
+        const r = await Branch.updateOne(
+            { _id: req.params.branchId, tenantId: req.tenant.tenantId, status: "active" },
+            { $set: { "ordering.pausedUntil": pausedUntil, "ordering.pauseReason": minutes ? reason || null : null } }
+        )
+        if (!r.matchedCount) return res.status(404).json({ code: "NOT_FOUND" })
+        await audit(req, "locales", "ok", minutes ? `pausa de pedidos ${minutes} min en ${req.params.branchId}` : `pedidos reanudados en ${req.params.branchId}`)
+        return res.status(200).json({ ok: true, pausedUntil })
+    } catch (error) {
+        console.error("Admin pause 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// Activar o dar de baja un local. La baja libera su lugar; siempre queda al menos uno.
+adminRouter.post("/admin/branches/:branchId/status", ...ownerGuards, validId("branchId"), ownerSign("locales"), async (req, res) => {
+    const parsed = z.strictObject({ status: z.enum(["active", "inactive"]) }).safeParse(req.body)
+    if (!parsed.success) return badRequest(res, parsed.error)
+    const tenantId = req.tenant.tenantId
+    const branchId = req.params.branchId
+
+    try {
+        if (parsed.data.status === "inactive") {
+            // Primero se "reserva" la baja: solo si queda más de uno (atómico)
+            const ok = await Tenant.findOneAndUpdate({ _id: tenantId, branchCount: { $gt: 1 } }, { $inc: { branchCount: -1 } }).lean()
+            if (!ok) return res.status(409).json({ code: "LAST_BRANCH" })
+            const b = await Branch.findOneAndUpdate({ _id: branchId, tenantId, status: "active" }, { $set: { status: "inactive" } }).lean()
+            if (!b) {
+                await Tenant.updateOne({ _id: tenantId }, { $inc: { branchCount: 1 } })
+                return res.status(404).json({ code: "NOT_FOUND" })
+            }
+        } else {
+            const slot = await Tenant.reserveBranchSlot(tenantId)
+            if (!slot) return res.status(409).json({ code: "BRANCH_LIMIT", maxBranches: req.restaurant.maxBranches })
+            const b = await Branch.findOneAndUpdate({ _id: branchId, tenantId, status: "inactive" }, { $set: { status: "active" } }).lean()
+            if (!b) {
+                await Tenant.releaseBranchSlot(tenantId)
+                return res.status(404).json({ code: "NOT_FOUND" })
+            }
+        }
+        await audit(req, "locales", "ok", `local ${branchId} → ${parsed.data.status}`)
+        return res.status(200).json({ ok: true })
+    } catch (error) {
+        console.error("Admin branch status 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  Impresoras
+// ═════════════════════════════════════════════════════════════════════════════
+// La URL con la clave se devuelve UNA sola vez (no-store): el dueño la pega en
+// la configuración de Server Direct Print de la Epson.
+adminRouter.post("/admin/branches/:branchId/printers", ...ownerGuards, validId("branchId"), ownerSign("impresoras"), async (req, res) => {
+    const parsed = printerCreateSchema.safeParse(req.body)
+    if (!parsed.success) return badRequest(res, parsed.error)
+    if (!publicApiBase()) return res.status(500).json({ code: "PUBLIC_API_URL_MISSING" })
+    const tenantId = req.tenant.tenantId
+
+    try {
+        const branch = await Branch.findOne({ _id: req.params.branchId, tenantId, status: "active" }).select("_id").lean()
+        if (!branch) return res.status(404).json({ code: "NOT_FOUND" })
+        const count = await Printer.countDocuments({ tenantId, branchId: branch._id, status: "active" })
+        if (count >= MAX_PER_BRANCH) return res.status(409).json({ code: "PRINTER_LIMIT", max: MAX_PER_BRANCH })
+
+        const { key, keyHash, keyPrefix } = newPrinterKey()
+        const printer = await Printer.create({
+            tenantId, branchId: branch._id, name: parsed.data.name, station: parsed.data.station || "general",
+            keyHash, keyPrefix, createdBy: req.user.uid,
+        })
+        await audit(req, "impresoras", "ok", `impresora ${printer._id} en local ${branch._id}`)
+        res.set("Cache-Control", "no-store")
+        return res.status(201).json({ printerId: String(printer._id), sdpUrl: sdpUrl(printer._id, key) })
+    } catch (error) {
+        if (error?.code === 11000) return res.status(409).json({ code: "PRINTER_NAME_IN_USE" })
+        console.error("Admin create printer 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+adminRouter.patch("/admin/printers/:printerId", ...ownerGuards, validId("printerId"), async (req, res) => {
+    const parsed = printerPatchSchema.safeParse(req.body)
+    if (!parsed.success) return badRequest(res, parsed.error)
+    const set = {}
+    if (parsed.data.name) set.name = parsed.data.name
+    if (parsed.data.station) set.station = parsed.data.station
+    try {
+        const r = await Printer.updateOne({ _id: req.params.printerId, tenantId: req.tenant.tenantId, status: "active" }, { $set: set }, { runValidators: true })
+        if (!r.matchedCount) return res.status(404).json({ code: "NOT_FOUND" })
+        return res.status(200).json({ ok: true })
+    } catch (error) {
+        if (error?.code === 11000) return res.status(409).json({ code: "PRINTER_NAME_IN_USE" })
+        console.error("Admin patch printer 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// Clave nueva: la vieja deja de servir en ese instante
+adminRouter.post("/admin/printers/:printerId/rotate", ...ownerGuards, validId("printerId"), ownerSign("impresoras"), async (req, res) => {
+    if (!publicApiBase()) return res.status(500).json({ code: "PUBLIC_API_URL_MISSING" })
+    try {
+        const { key, keyHash, keyPrefix } = newPrinterKey()
+        const r = await Printer.updateOne(
+            { _id: req.params.printerId, tenantId: req.tenant.tenantId, status: "active" },
+            { $set: { keyHash, keyPrefix, keyRotatedAt: new Date() } }
+        )
+        if (!r.matchedCount) return res.status(404).json({ code: "NOT_FOUND" })
+        await audit(req, "impresoras", "ok", `clave nueva impresora ${req.params.printerId}`)
+        res.set("Cache-Control", "no-store")
+        return res.status(200).json({ sdpUrl: sdpUrl(req.params.printerId, key) })
+    } catch (error) {
+        console.error("Admin rotate printer 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+adminRouter.post("/admin/printers/:printerId/revoke", ...ownerGuards, validId("printerId"), ownerSign("impresoras"), async (req, res) => {
+    try {
+        const r = await Printer.updateOne(
+            { _id: req.params.printerId, tenantId: req.tenant.tenantId, status: "active" },
+            { $set: { status: "revoked", revokedAt: new Date() } }
+        )
+        if (!r.matchedCount) return res.status(404).json({ code: "NOT_FOUND" })
+        await audit(req, "impresoras", "ok", `impresora ${req.params.printerId} revocada`)
+        return res.status(200).json({ ok: true })
+    } catch (error) {
+        console.error("Admin revoke printer 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  Personal
+// ═════════════════════════════════════════════════════════════════════════════
+// Camarero, cocina y barra: sin cuenta, se identifican con su signPin en el
+// equipo del local. Encargado y repartidor: cuenta de Firebase nueva (mail sin
+// cuenta previa) y eligen su contraseña con el link que les llega.
+adminRouter.post("/admin/employees", ...ownerGuards, ownerSign("personal"), async (req, res) => {
+    const parsed = employeeCreateSchema.safeParse(req.body)
+    if (!parsed.success) return badRequest(res, parsed.error)
+    const e = parsed.data
+    if (isWeakPin(e.signPin)) return res.status(400).json({ code: "WEAK_PIN" })
+    if (!hasModule(req, MODULE_FOR_ROLE[e.role])) return res.status(409).json({ code: "MODULE_REQUIRED", module: MODULE_FOR_ROLE[e.role] })
+
+    const tenantId = req.tenant.tenantId
+    const branchIds = await ownBranchIds(req, e.branchIds)
+    if (!branchIds) return res.status(400).json({ code: "INVALID_BRANCHES" })
+
+    const withAccount = ROLES_WITH_ACCOUNT.includes(e.role)
+    let uid = null
+    try {
+        if (withAccount) {
+            // Solo cuentas nuevas: nunca se le da un rol a una cuenta existente
+            try {
+                await auth.getUserByEmail(e.email)
+                return res.status(409).json({ code: "EMAIL_IN_USE" })
+            } catch (err) {
+                if (err?.code !== "auth/user-not-found") throw err
+            }
+            const created = await auth.createUser({
+                email: e.email, emailVerified: true, displayName: e.name,
+                password: crypto.randomBytes(32).toString("base64url"),
+            })
+            uid = created.uid
+            await auth.setCustomUserClaims(uid, { ...(created.customClaims || {}), role: e.role, tenantId: String(tenantId), branchIds })
+        }
+
+        const signPinHash = await hashPin(e.signPin, EMPLOYEE_PIN_REGEX)
+        const emp = await Employee.create({
+            tenantId, branchIds, name: e.name, role: e.role, firebaseUid: uid, signPinHash, pinUpdatedAt: new Date(), createdBy: req.user.uid,
+        })
+        if (withAccount) sendPasswordResetEmail(e.email, ownerMailLang(req)).catch((err) => console.error("Staff access mail 🔴", err?.code))
+        await audit(req, "personal", "ok", `alta ${e.role} ${emp._id}`)
+        return res.status(201).json({ employeeId: String(emp._id) })
+    } catch (error) {
+        if (uid) await auth.deleteUser(uid).catch((err) => console.error("Rollback deleteUser 🔴", err?.code))
+        await audit(req, "personal", "error", `alta ${e.role} fallida`)
+        if (error?.code === "auth/email-already-exists") return res.status(409).json({ code: "EMAIL_IN_USE" })
+        if (error?.name === "ValidationError") return res.status(400).json({ code: "VALIDATION_ERROR" })
+        console.error("Admin create employee 🔴", error?.code || error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// Nombre y locales. Si tiene cuenta, se actualizan sus claims (merge) y se
+// revocan sus sesiones para que el cambio rija ya.
+adminRouter.patch("/admin/employees/:employeeId", ...ownerGuards, validId("employeeId"), ownerSign("personal"), async (req, res) => {
+    const parsed = employeePatchSchema.safeParse(req.body)
+    if (!parsed.success) return badRequest(res, parsed.error)
+    const tenantId = req.tenant.tenantId
+    try {
+        const emp = await Employee.findOne({ _id: req.params.employeeId, tenantId, role: { $ne: "admin" } }).select("role firebaseUid").lean()
+        if (!emp) return res.status(404).json({ code: "NOT_FOUND" })
+
+        const set = {}
+        if (parsed.data.name) set.name = parsed.data.name
+        if (parsed.data.branchIds) {
+            const ids = await ownBranchIds(req, parsed.data.branchIds)
+            if (!ids) return res.status(400).json({ code: "INVALID_BRANCHES" })
+            set.branchIds = ids
+        }
+        await Employee.updateOne({ _id: emp._id, tenantId }, { $set: set }, { runValidators: true })
+
+        if (set.branchIds && emp.firebaseUid) {
+            const user = await auth.getUser(emp.firebaseUid)
+            await auth.setCustomUserClaims(emp.firebaseUid, { ...(user.customClaims || {}), branchIds: set.branchIds })
+            await auth.revokeRefreshTokens(emp.firebaseUid)
+        }
+        await audit(req, "personal", "ok", `edición empleado ${emp._id}: ${Object.keys(set).join(", ")}`)
+        return res.status(200).json({ ok: true })
+    } catch (error) {
+        console.error("Admin patch employee 🔴", error?.code || error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// Alta o baja. Nunca se borra (rompería la auditoría). La baja deshabilita la
+// cuenta en Firebase y corta sus sesiones al instante.
+adminRouter.post("/admin/employees/:employeeId/status", ...ownerGuards, validId("employeeId"), ownerSign("personal"), async (req, res) => {
+    const parsed = z.strictObject({ active: z.boolean() }).safeParse(req.body)
+    if (!parsed.success) return badRequest(res, parsed.error)
+    const active = parsed.data.active
+    const tenantId = req.tenant.tenantId
+    try {
+        const emp = await Employee.findOneAndUpdate(
+            { _id: req.params.employeeId, tenantId, role: { $ne: "admin" }, active: !active },
+            { $set: { active, deactivatedAt: active ? null : new Date() } }
+        ).select("firebaseUid").lean()
+        if (!emp) return res.status(404).json({ code: "NOT_FOUND" })
+        if (emp.firebaseUid) {
+            await auth.updateUser(emp.firebaseUid, { disabled: !active })
+            if (!active) await auth.revokeRefreshTokens(emp.firebaseUid)
+        }
+        await audit(req, "personal", "ok", `empleado ${emp._id} → ${active ? "activo" : "baja"}`)
+        return res.status(200).json({ ok: true })
+    } catch (error) {
+        console.error("Admin employee status 🔴", error?.code || error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// Clave nueva para un empleado (la olvidó o quedó bloqueado). La elige el dueño
+// con el empleado al lado; se guarda solo el hash.
+adminRouter.post("/admin/employees/:employeeId/sign-pin", ...ownerGuards, validId("employeeId"), ownerSign("personal"), async (req, res) => {
+    const parsed = z.strictObject({ newPin: pinField }).safeParse(req.body)
+    if (!parsed.success) return badRequest(res, parsed.error)
+    if (isWeakPin(parsed.data.newPin)) return res.status(400).json({ code: "WEAK_PIN" })
+    try {
+        const signPinHash = await hashPin(parsed.data.newPin, EMPLOYEE_PIN_REGEX)
+        const r = await Employee.updateOne(
+            { _id: req.params.employeeId, tenantId: req.tenant.tenantId, role: { $ne: "admin" }, active: true },
+            { $set: { signPinHash, pinUpdatedAt: new Date(), pinFailedCount: 0, pinLockedUntil: null } }
+        )
+        if (!r.matchedCount) return res.status(404).json({ code: "NOT_FOUND" })
+        await audit(req, "personal", "ok", `clave nueva empleado ${req.params.employeeId}`)
+        return res.status(200).json({ ok: true })
+    } catch (error) {
+        console.error("Admin employee pin 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+module.exports = adminRouter

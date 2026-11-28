@@ -61,6 +61,13 @@ EmployeeSchema.index(
 );
 EmployeeSchema.index({ tenantId: 1, branchIds: 1, active: 1 });
 
+// Un solo dueño (el cliente que pagó): la base rechaza un segundo admin activo.
+// Para cambiarlo, el superadmin da de baja al actual (active: false) y crea el nuevo.
+EmployeeSchema.index(
+    { tenantId: 1, role: 1 },
+    { unique: true, partialFilterExpression: { role: "admin", active: true }, name: "un_solo_dueno" }
+);
+
 module.exports = mongoose.model("Employee", EmployeeSchema);
 module.exports.EMPLOYEE_ROLES = EMPLOYEE_ROLES;
 module.exports.ROLES_WITH_ACCOUNT = ROLES_WITH_ACCOUNT;

@@ -38,7 +38,16 @@ function pepperize(pin) {
     return crypto.createHmac("sha256", getPepper()).update(String(pin), "utf8").digest();
 }
 
-const isWeakPin = (pin) => WEAK_PINS.has(String(pin));
+// Débil: de la lista, todos los dígitos iguales (7777) o una escalera (2345, 8765)
+const isWeakPin = (pin) => {
+    const s = String(pin);
+    if (WEAK_PINS.has(s)) return true;
+    if (/^(\d)\1+$/.test(s)) return true;
+    const d = [...s].map(Number);
+    const up = d.every((v, i) => i === 0 || v === d[i - 1] + 1);
+    const down = d.every((v, i) => i === 0 || v === d[i - 1] - 1);
+    return up || down;
+};
 
 async function hashPin(pin, regex = PIN_REGEX) {
     if (!regex.test(String(pin))) throw new Error("Formato de clave inválido");
@@ -68,16 +77,23 @@ async function verifyPinHash(pin, stored, regex = PIN_REGEX) {
     return candidate.length === expected.length && crypto.timingSafeEqual(candidate, expected);
 }
 
-// Clave del panel (la usan requireSignature y el login del admin). Sin cambios de comportamiento.
-async function verifyPin(pin) {
+// Clave guardada en una variable de entorno (hash scrypt + pepper). Nunca se
+// edita desde la app: se genera con un script en el servidor.
+async function verifyEnvPin(pin, envKey) {
     if (typeof pin !== "string" || !PIN_REGEX.test(pin)) return false;
 
-    const stored = process.env.ADMIN_SIGN_PIN_HASH;
-    if (!stored) throw new Error("ADMIN_SIGN_PIN_HASH no configurado");
+    const stored = process.env[envKey];
+    if (!stored) throw new Error(`${envKey} no configurado`);
     if (stored.split(":").length !== 6 || !stored.startsWith("scrypt:")) {
-        throw new Error("ADMIN_SIGN_PIN_HASH con formato inválido");
+        throw new Error(`${envKey} con formato inválido`);
     }
     return verifyPinHash(pin, stored, PIN_REGEX);
 }
 
-module.exports = { hashPin, verifyPin, verifyPinHash, isWeakPin, PIN_REGEX, EMPLOYEE_PIN_REGEX };
+// Dos claves distintas para el superadmin, así una filtración no da las dos:
+// - verifyPin: clave de FIRMA de acciones (la usa requireSignature)
+// - verifyAccessPin: clave de ACCESO, segundo factor del login
+const verifyPin = (pin) => verifyEnvPin(pin, "ADMIN_SIGN_PIN_HASH");
+const verifyAccessPin = (pin) => verifyEnvPin(pin, "ADMIN_ACCESS_PIN_HASH");
+
+module.exports = { hashPin, verifyPin, verifyAccessPin, verifyPinHash, isWeakPin, PIN_REGEX, EMPLOYEE_PIN_REGEX };

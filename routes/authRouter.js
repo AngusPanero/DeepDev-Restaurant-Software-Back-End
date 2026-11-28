@@ -18,9 +18,9 @@ const { requireSignature } = require("../middleware/requireSignature")
 // Axios
 const axios = require("axios")
 // Clave de firma del admin (mismo hash scrypt + pepper que el panel)
-const { verifyPin } = require("../utils/signPin")
+const { verifyAccessPin } = require("../utils/signPin")
 // Mails de verificación y reset: link de Firebase enviado por SMTP con la plantilla de DeepDev
-const { sendVerificationEmail, sendPasswordResetEmail, isFirebaseLimit, pickLanguage } = require("./contactRouter")
+const { sendVerificationEmail, sendPasswordResetEmail, sendSuperadminLoginAlert, isFirebaseLimit, pickLanguage } = require("./contactRouter")
 
 const esProduccion = (process.env.NODE_ENV === 'production');
 
@@ -60,6 +60,9 @@ const getClientIp = (req) => {
     if (cfIp) return String(cfIp);
     return req.ip || null;
 };
+
+// Cuenta de DeepDev (superadmin o la claim admin de makeAdmin.js)
+const isPrivileged = (claims) => claims?.admin === true || claims?.role === "superadmin";
 
 const normalizeEmail = (value) =>
     typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -161,9 +164,10 @@ async function checkAdminPin(req, res, email, pin) {
 
     let ok = false;
     try {
-        ok = await verifyPin(typeof pin === "string" ? pin : "");
+        // Clave de ACCESO (distinta de la de firma de acciones)
+        ok = await verifyAccessPin(typeof pin === "string" ? pin : "");
     } catch (error) {
-        console.error("Clave de firma sin configurar 🔴", error?.message);
+        console.error("Clave de acceso sin configurar 🔴", error?.message);
         return res.status(500).json({ code: "auth/pin-not-configured" });
     }
     if (ok) {
@@ -185,6 +189,7 @@ function notifyExistingAccount(email, language) {
     inBackground(async () => {
         const user = await auth.getUserByEmail(email);
         if (user.disabled || user.customClaims?.banned === true) return;
+        if (isPrivileged(user.customClaims)) return; // superadmin: nunca por la web pública
         if (user.emailVerified) await sendPasswordResetEmail(email, language);
         else await sendVerificationEmail(email, language);
     }, "register-existing");
@@ -311,14 +316,14 @@ authRouter.post("/login", loginLimiter, async (req, res) => {
             return res.status(403).json({ code: "auth/user-banned", message: "User is banned" });
         }
 
-        // 5b. Restaurante suspendido (falta de pago): no entra nadie de ese local.
+        // 5b. Restaurante desactivado por el superadmin: no entra nadie del restaurante.
         //     Solo se avisa con la contraseña ya validada, así no delata nada.
         const loginRole = verifyToken.roleOf(decoded);
         const loginTenant = verifyToken.tenantOf(decoded).tenantId;
         if (verifyToken.TENANT_ROLES.includes(loginRole) && loginTenant) {
             const tenantStatus = await verifyToken.tenantStatus(loginTenant);
             if (tenantStatus !== "active") {
-                return res.status(403).json({ code: "TENANT_SUSPENDED", message: "Account suspended" });
+                return res.status(403).json({ code: "RESTAURANT_DISABLED", message: "Account disabled" });
             }
         }
 
@@ -347,6 +352,12 @@ authRouter.post("/login", loginLimiter, async (req, res) => {
 
         // 9. Cookie httpOnly (el token NO viaja en el body: el JS no lo puede leer)
         res.cookie("idToken", idToken, { ...COOKIE_BASE, maxAge: 60 * 60 * 1000 });
+
+        // 10. Aviso al superadmin de cada ingreso a su cuenta (si no fue él, se entera)
+        if (isPrivileged(decoded)) {
+            const alert = { ip: getClientIp(req), userAgent: req.headers["user-agent"], country: req.headers["cf-ipcountry"] };
+            inBackground(() => sendSuperadminLoginAlert(decoded.email, alert), "superadmin-login-alert");
+        }
 
         const user = toUserPayload(decoded);
         return res.status(200).json({ user, isAdmin: user.admin });
@@ -399,6 +410,13 @@ authRouter.post("/reset-password", loginLimiter, async (req, res) => {
             // Baneados y cuentas deshabilitadas no reciben link
             const userRecord = await auth.getUserByEmail(email);
             if (userRecord.disabled || userRecord.customClaims?.banned === true) return;
+            // La contraseña del superadmin NO se resetea desde la web: si alguien
+            // entra a su mail, no puede tomar la cuenta. Se cambia solo por script.
+            // Al cliente se le responde igual (200), así no delata qué cuenta es.
+            if (isPrivileged(userRecord.customClaims)) {
+                console.warn(`RESET_BLOCKED_PRIVILEGED // ip=${getClientIp(req)}`);
+                return;
+            }
             await sendPasswordResetEmail(email, language);
         } catch (error) {
             if (error?.code === "auth/user-not-found") return;
@@ -514,10 +532,13 @@ authRouter.get("/me", verifyToken, checkBanned, (req, res) => {
 // a los enum de SecurityIncidentSchema.
 // allows(claims) recibe las claims del token verificado (o las actuales de Firebase).
 const PROTECTED_ZONES = {
+    // Panel del DUEÑO del restaurante (AdminDashboard, ruta /admin): rol admin
+    // con su restaurante en el token. Un cliente, encargado o camarero que llegue
+    // rompiendo el PrivateRoute queda registrado y baneado.
     admin: {
-        allows: (c) => c?.admin === true,
+        allows: (c) => c?.role === "admin" && typeof c?.tenantId === "string" && /^[a-f0-9]{24}$/i.test(c.tenantId),
         type:   "unauthorized-admin-access",
-        reason: "Unauthorized admin access attempt",
+        reason: "Unauthorized restaurant admin access attempt",
     },
     // Panel de DeepDev (SuperAdminDashboard): hace falta el rol Y la claim admin,
     // las dos escritas solo por makeAdmin.js. Un dueño de restaurante no la tiene.
@@ -653,7 +674,7 @@ const verifyZoneAccess = (zoneKey) => async (req, res) => {
     });
 };
 
-// ─── POST /security/verify-admin-access ──────────────────────── (AdminDashboard)
+// ─── POST /security/verify-admin-access ───── (AdminDashboard: panel del dueño)
 // Fuera del prefijo /admin a propósito, para que no choque con otros routers.
 // zoneEntry: IP bloqueada → 403 · sin sesión válida → strike a la IP · si no,
 // pasa a verifyZoneAccess, que banea si la cuenta no es admin.

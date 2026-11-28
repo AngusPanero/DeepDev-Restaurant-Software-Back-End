@@ -2,7 +2,7 @@ const mongoose = require("mongoose");
 
 // Local de un restaurante. Todo lo que pasa en sala, cocina y pedidos cuelga
 // de un branchId, y SIEMPRE se busca junto con su tenantId: { _id, tenantId }.
-const CURRENCIES = ["EUR", "CHF", "ARS", "USD"];
+// La moneda NO se guarda por local: es la de la instalación (variable CURRENCY).
 const LANGUAGES = ["es", "en", "de", "it", "fr"];
 const CHANNELS = ["pickup", "delivery"];
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -79,7 +79,6 @@ const BranchSchema = new mongoose.Schema(
 
         // Se completan desde la dirección (no desde el navegador de quien lo carga)
         timezone:        { type: String, required: true, validate: { validator: isValidTimeZone, message: "Zona horaria inválida" } },
-        currency:        { type: String, enum: CURRENCIES, required: true },
         languages:       { type: [{ type: String, enum: LANGUAGES }], default: ["es"], validate: maxItems(LANGUAGES.length) },
         defaultLanguage: { type: String, enum: LANGUAGES, default: "es" },
 
@@ -106,6 +105,5 @@ BranchSchema.index({ tenantId: 1, name: 1 }, { unique: true });
 BranchSchema.index({ location: "2dsphere" }); // los documentos sin location se saltean
 
 module.exports = mongoose.model("Branch", BranchSchema);
-module.exports.CURRENCIES = CURRENCIES;
 module.exports.LANGUAGES = LANGUAGES;
 module.exports.isValidTimeZone = isValidTimeZone;

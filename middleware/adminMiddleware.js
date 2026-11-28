@@ -199,30 +199,34 @@ adminMiddleware.zoneEntry = async (req, res, next) => {
         return next();
     }
 
+    // Con sesión válida NO se mira el bloqueo de IP: el dueño de un restaurante
+    // comparte la IP del wifi del local con clientes y empleados, y un tercero
+    // no puede dejarlo afuera de su panel. Si la sesión es de alguien sin
+    // permiso, verifyZoneAccess lo registra y lo banea igual.
+    if (session.decoded) {
+        const decoded = session.decoded;
+        if (decoded.banned === true) {
+            return res.status(403).json({ code: "USER_BANNED", message: "User is banned" });
+        }
+        if (decoded.email_verified !== true) {
+            return res.status(403).json({ code: "auth/email-not-verified", message: "Email not verified" });
+        }
+        req.user = decoded;
+        return next();
+    }
+
+    // Sin sesión válida: el bloqueo de IP sí aplica
     const minutes = await ipBlockMinutesLeft(getClientIp(req));
     if (minutes > 0) return blockedResponse(res, minutes);
 
     if (session.revoked) {
         return res.status(401).json({ code: "auth/session-revoked", message: "Session revoked" });
     }
-    if (session.invalid) {
-        await strikeIp(req, session.invalid);
-        return res.status(401).json({ message: "Unauthorized" });
-    }
-
-    const decoded = session.decoded;
-    if (decoded.banned === true) {
-        return res.status(403).json({ code: "USER_BANNED", message: "User is banned" });
-    }
-    if (decoded.email_verified !== true) {
-        return res.status(403).json({ code: "auth/email-not-verified", message: "Email not verified" });
-    }
-
-    req.user = decoded;
-    return next();
+    await strikeIp(req, session.invalid || "no-session");
+    return res.status(401).json({ message: "Unauthorized" });
 };
 
-// ─── Visita a /admin sin sesión: la llama el PrivateRoute ────────────────────
+// ─── Visita a /superadmin o /admin sin sesión: la llama el PrivateRoute ──────
 // No lee la cookie a propósito: solo cuenta la visita de esa IP. Así un usuario
 // con sesión que todavía no cargó nunca dispara un ban desde acá.
 adminMiddleware.zoneVisit = async (req, res) => {

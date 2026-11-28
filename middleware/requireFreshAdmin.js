@@ -1,4 +1,4 @@
-// Vuelve a consultar Firebase en el momento: si al admin le sacaron el claim,
+// Vuelve a consultar Firebase en el momento: si al superadmin le sacaron el claim o el rol,
 // lo banearon o deshabilitaron la cuenta, no puede firmar aunque su cookie siga vigente.
 // Va DESPUÉS de adminMiddleware (que deja el token verificado en req.user).
 const auth = require("../config/firebase");
@@ -12,7 +12,10 @@ const requireFreshAdmin = async (req, res, next) => {
     try {
         const user = await auth.getUser(uid);
         const claims = user.customClaims || {};
-        if (user.disabled || claims.banned === true || claims.admin !== true) {
+        // Además de la claim admin, el rol superadmin: un dueño de restaurante (role
+        // "admin" sin la claim) nunca firma acciones del panel de DeepDev
+        const role = typeof claims.role === "string" ? claims.role : "superadmin"; // cuentas viejas sin role
+        if (user.disabled || claims.banned === true || claims.admin !== true || role !== "superadmin") {
             return res.status(403).json({ message: "ACCESS_DENIED: ADMIN_ONLY_ZONE 🔴" });
         }
         req.freshAdmin = { uid: user.uid, email: user.email || null };
