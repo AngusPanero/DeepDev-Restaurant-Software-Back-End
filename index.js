@@ -43,6 +43,7 @@ const contactRouter = require("./routes/contactRouter")
 const firebaseRouter = require("./routes/firebaseRouter")
 const superAdminRouter = require("./routes/superAdminRouter")
 const adminRouter = require("./routes/adminRouter")
+const deviceRouter = require("./routes/deviceRouter")
 const { statusRoute, maintenanceGuard } = require("./middleware/maintenance")
 
 const app = express()
@@ -71,8 +72,9 @@ const ALLOWED_ORIGINS = [...new Set([
     cleanOrigin(process.env.BACKEND_RENDER_URL),
     ...withAndWithoutWww(cleanOrigin(process.env.FRONT_END)),
     cleanOrigin(process.env.FRONT_END_WWW),
-    // localhost solo fuera de producción
+    // localhost y el túnel de pruebas (ngrok) solo fuera de producción
     esProduccion ? "" : cleanOrigin(process.env.LOCAL_HOST),
+    esProduccion ? "" : cleanOrigin(process.env.DEV_TUNNEL_URL),
 ].filter((origin) => /^https?:\/\/[^/\s]+$/.test(origin)))]
 
 console.log("🌐 CORS habilitado para:", ALLOWED_ORIGINS.join(" · ") || "(ninguno: revisá FRONT_END)")
@@ -86,14 +88,20 @@ app.use(cors({
     origin: ALLOWED_ORIGINS,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
     credentials: true,
-    allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"]
+    // X-Device-*: firma de los equipos del local (deviceRouter)
+    allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "X-Device-Ts", "X-Device-Nonce", "X-Device-Sig"]
 }))
 
 // TODO (Angus): cuando sumemos los webhooks de Stripe / Mercado Pago, su ruta va
 // ACÁ, antes de express.json(), con express.raw(): la firma se verifica sobre el body crudo.
 
 // Express 5 ya trae el parser de JSON: body-parser no hace falta.
-app.use(express.json({ limit: "100kb" }))
+// En /device se guarda además el body crudo: la firma del equipo se verifica
+// sobre los bytes exactos que mandó, no sobre el JSON ya re-armado.
+app.use(express.json({
+    limit: "100kb",
+    verify: (req, _res, buf) => { if (req.url.startsWith("/device/")) req.rawBody = Buffer.from(buf) },
+}))
 app.use(cookieParser())
 
 // Health check de Render (Settings → Health Check Path: /api/status)
@@ -105,6 +113,7 @@ app.use(contactRouter)
 app.use(firebaseRouter)
 app.use(superAdminRouter)
 app.use(adminRouter)
+app.use(deviceRouter)
 
 app.use((req, res) => {
     res.status(404).json({ code: "NOT_FOUND" })

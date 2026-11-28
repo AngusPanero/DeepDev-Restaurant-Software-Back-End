@@ -21,10 +21,15 @@ const Tenant = require("../models/TenantSchema")
 const Branch = require("../models/BranchSchema")
 const Employee = require("../models/EmployeeSchema")
 const Printer = require("../models/PrinterSchema")
+const Device = require("../models/DeviceSchema")
+const FloorPlan = require("../models/FloorPlanSchema")
+const { pairingHash, forgetKey } = require("./deviceRouter")
 const { ROLES_WITH_ACCOUNT } = Employee
 const { LANGUAGES, isValidTimeZone } = Branch
 const { STATIONS, MAX_PER_BRANCH } = Printer
 const { serverCurrency } = Tenant
+const DEVICES_PER_BRANCH = Device.MAX_PER_BRANCH
+const { TABLE_SHAPES, LIMITS: PLAN, tableSize } = FloorPlan
 
 const verifyToken = require("../middleware/authMiddleware")
 const { audit } = require("../middleware/requireSignature")
@@ -142,6 +147,27 @@ const slotSchema = z.strictObject({
     open: z.string().regex(HHMM),
     close: z.string().regex(HHMM),
 }).refine((s) => s.open !== s.close, "Apertura y cierre iguales")
+// Dos franjas del mismo día y canal no se pueden pisar (si cierra antes de
+// abrir, cruza la medianoche). La misma regla que el panel, pero acá es la que vale.
+const toMin = (hhmm) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5))
+const slotSpan = (s) => { const o = toMin(s.open); let c = toMin(s.close); if (c <= o) c += 1440; return [o, c] }
+// También entre días seguidos: el viernes 20:00–01:00 pisa al sábado 00:30–02:00
+const pairOverlaps = (a, b) => {
+    if (a.channel !== b.channel) return false
+    const [ao, ac] = slotSpan(a), [bo, bc] = slotSpan(b)
+    const hit = (x0, x1, y0, y1) => x0 < y1 && y0 < x1
+    if (a.day === b.day && hit(ao, ac, bo, bc)) return true
+    if ((a.day + 1) % 7 === b.day && hit(ao, ac, bo + 1440, bc + 1440)) return true
+    if ((b.day + 1) % 7 === a.day && hit(bo, bc, ao + 1440, ac + 1440)) return true
+    return false
+}
+const slotsOverlap = (slots) => {
+    for (let i = 0; i < slots.length; i++) for (let j = i + 1; j < slots.length; j++) {
+        if (pairOverlaps(slots[i], slots[j])) return true
+    }
+    return false
+}
+
 const specialDaySchema = z.strictObject({
     date: z.string().regex(YMD),
     closed: z.boolean(),
@@ -157,7 +183,7 @@ const branchPatchSchema = z.strictObject({
     physicallyClosed: z.boolean().optional(),
     ordering: z.strictObject({
         enabled: z.boolean().optional(),
-        slots: z.array(slotSchema).max(42).optional(),
+        slots: z.array(slotSchema).max(42).refine((v) => !slotsOverlap(v), "Hay horarios superpuestos").optional(),
         specialDays: z.array(specialDaySchema).max(120).optional(),
         lastOrderMinutes: z.number().int().min(0).max(180).optional(),
         maxOrdersPer15Min: z.number().int().min(1).max(500).nullable().optional(),
@@ -213,16 +239,17 @@ const ownerMailLang = (req) => pickLanguage(MAIL_LANG_BY_COUNTRY[req.restaurant.
 adminRouter.get("/admin/overview", ...ownerGuards, async (req, res) => {
     try {
         const tenantId = req.tenant.tenantId
-        const [branches, printers, employees] = await Promise.all([
+        const [branches, printers, employees, devices] = await Promise.all([
             Branch.find({ tenantId }).select("name address timezone languages physicallyClosed ordering status").sort({ createdAt: 1 }).limit(40).lean(),
             Printer.find({ tenantId }).select("branchId name station model keyPrefix status lastSeenAt lastJobAt failedJobs").sort({ createdAt: 1 }).limit(200).lean(),
             Employee.find({ tenantId }).select("name role branchIds active pinLockedUntil pinUpdatedAt").sort({ role: 1, name: 1 }).limit(500).lean(),
+            Device.find({ tenantId, status: { $ne: "revoked" } }).select("branchId name status pairingExpiresAt pairedAt lastSeenAt").sort({ createdAt: 1 }).limit(600).lean(),
         ])
         const r = req.restaurant
         res.set("Cache-Control", "no-store")
         return res.status(200).json({
             currency: serverCurrency(),
-            limits: { printersPerBranch: MAX_PER_BRANCH },
+            limits: { printersPerBranch: MAX_PER_BRANCH, devicesPerBranch: DEVICES_PER_BRANCH },
             restaurant: { name: r.name, country: r.country, product: r.product, modules: r.modules, maxBranches: r.maxBranches, branchCount: r.branchCount },
             owner: {
                 name: req.owner.name,
@@ -245,6 +272,12 @@ adminRouter.get("/admin/overview", ...ownerGuards, async (req, res) => {
             employees: employees.filter((e) => e.role !== "admin").map((e) => ({
                 id: String(e._id), name: e.name, role: e.role, branchIds: (e.branchIds || []).map(String), active: e.active,
                 pinLocked: !!(e.pinLockedUntil && new Date(e.pinLockedUntil) > new Date()),
+            })),
+            devices: devices.map((d) => ({
+                id: String(d._id), branchId: String(d.branchId), name: d.name, status: d.status,
+                // Un pendiente vencido se muestra como tal: hace falta un código nuevo
+                pairingExpiresAt: d.status === "pending" ? d.pairingExpiresAt : null,
+                pairedAt: d.pairedAt, lastSeenAt: d.lastSeenAt,
             })),
         })
     } catch (error) {
@@ -611,6 +644,224 @@ adminRouter.post("/admin/employees/:employeeId/sign-pin", ...ownerGuards, validI
         return res.status(200).json({ ok: true })
     } catch (error) {
         console.error("Admin employee pin 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  Equipos del local (tablets, pantallas, móviles de sala)
+// ═════════════════════════════════════════════════════════════════════════════
+const PAIRING_TTL_MS = 10 * 60 * 1000
+const deviceNameSchema = z.strictObject({ name: line(2, 60) })
+
+// Código de 6 dígitos con crypto (nunca Math.random). Se guarda solo su HMAC;
+// si choca con otro pendiente (índice único) se genera otro.
+async function issuePairingCode(filter, setExtra = {}) {
+    for (let i = 0; i < 5; i++) {
+        const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, "0")
+        const expiresAt = new Date(Date.now() + PAIRING_TTL_MS)
+        try {
+            const doc = await Device.findOneAndUpdate(
+                filter,
+                { $set: { pairingCodeHash: pairingHash(code), pairingExpiresAt: expiresAt, ...setExtra } },
+                { returnDocument: "after" }
+            ).select("_id").lean()
+            return doc ? { code, expiresAt, deviceId: String(doc._id) } : null
+        } catch (error) {
+            if (error?.code !== 11000) throw error
+        }
+    }
+    throw new Error("No se pudo generar un código único")
+}
+
+// Alta: queda "pendiente" con un código que sirve una vez durante 10 minutos.
+// El código se muestra una sola vez y no se puede volver a leer.
+adminRouter.post("/admin/branches/:branchId/devices", ...ownerGuards, validId("branchId"), ownerSign("equipos"), async (req, res) => {
+    const parsed = deviceNameSchema.safeParse(req.body)
+    if (!parsed.success) return badRequest(res, parsed.error)
+    const tenantId = req.tenant.tenantId
+    try {
+        const branch = await Branch.findOne({ _id: req.params.branchId, tenantId, status: "active" }).select("_id").lean()
+        if (!branch) return res.status(404).json({ code: "NOT_FOUND" })
+        const count = await Device.countDocuments({ tenantId, branchId: branch._id, status: { $ne: "revoked" } })
+        if (count >= DEVICES_PER_BRANCH) return res.status(409).json({ code: "DEVICE_LIMIT", max: DEVICES_PER_BRANCH })
+
+        const device = await Device.create({ tenantId, branchId: branch._id, name: parsed.data.name, createdBy: req.user.uid })
+        const issued = await issuePairingCode({ _id: device._id, tenantId, status: "pending" })
+        await audit(req, "equipos", "ok", `nuevo equipo ${device._id}`)
+        res.set("Cache-Control", "no-store")
+        return res.status(201).json({ deviceId: String(device._id), code: issued.code, expiresAt: issued.expiresAt })
+    } catch (error) {
+        if (error?.name === "ValidationError") return res.status(400).json({ code: "VALIDATION_ERROR" })
+        console.error("Admin create device 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// Código nuevo para un equipo que todavía no se emparejó (el anterior venció)
+adminRouter.post("/admin/devices/:deviceId/code", ...ownerGuards, validId("deviceId"), ownerSign("equipos"), async (req, res) => {
+    try {
+        const issued = await issuePairingCode({ _id: req.params.deviceId, tenantId: req.tenant.tenantId, status: "pending" })
+        if (!issued) return res.status(404).json({ code: "NOT_FOUND" })
+        await audit(req, "equipos", "ok", `código nuevo equipo ${issued.deviceId}`)
+        res.set("Cache-Control", "no-store")
+        return res.status(200).json({ code: issued.code, expiresAt: issued.expiresAt })
+    } catch (error) {
+        console.error("Admin device code 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// Renombrar (sin clave: no cambia ningún permiso)
+adminRouter.patch("/admin/devices/:deviceId", ...ownerGuards, validId("deviceId"), async (req, res) => {
+    const parsed = deviceNameSchema.safeParse(req.body)
+    if (!parsed.success) return badRequest(res, parsed.error)
+    try {
+        const r = await Device.updateOne({ _id: req.params.deviceId, tenantId: req.tenant.tenantId, status: { $ne: "revoked" } }, { $set: { name: parsed.data.name } }, { runValidators: true })
+        if (!r.matchedCount) return res.status(404).json({ code: "NOT_FOUND" })
+        return res.status(200).json({ ok: true })
+    } catch (error) {
+        console.error("Admin rename device 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// Revocar: credencial, llave y sesión del empleado borradas al instante.
+// El siguiente pedido de esa tablet ya recibe 401 y vuelve a pedir código.
+adminRouter.post("/admin/devices/:deviceId/revoke", ...ownerGuards, validId("deviceId"), ownerSign("equipos"), async (req, res) => {
+    try {
+        const r = await Device.updateOne(
+            { _id: req.params.deviceId, tenantId: req.tenant.tenantId, status: { $ne: "revoked" } },
+            { $set: { status: "revoked", revokedAt: new Date(), staffSession: null, pairingExpiresAt: null }, $unset: { credHash: 1, publicKeyJwk: 1, pairingCodeHash: 1 } }
+        )
+        if (!r.matchedCount) return res.status(404).json({ code: "NOT_FOUND" })
+        forgetKey(req.params.deviceId)
+        await audit(req, "equipos", "ok", `equipo revocado ${req.params.deviceId}`)
+        return res.status(200).json({ ok: true })
+    } catch (error) {
+        console.error("Admin revoke device 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  Plano del local: plantas, mesas, paredes y rótulos
+// ═════════════════════════════════════════════════════════════════════════════
+const gridInt = (max) => z.number().int().min(0).max(max)
+const planKey = z.string().regex(/^[a-z0-9-]{1,24}$/)
+const tableSchema = z.strictObject({
+    key: planKey,
+    label: line(1, 12),
+    shape: z.enum(Object.keys(TABLE_SHAPES)),
+    x: gridInt(PLAN.maxW), y: gridInt(PLAN.maxH),
+    rot: z.union([z.literal(0), z.literal(90)]),
+    seats: z.number().int().min(1).max(8),
+})
+const wallSchema = z.strictObject({ x1: gridInt(PLAN.maxW), y1: gridInt(PLAN.maxH), x2: gridInt(PLAN.maxW), y2: gridInt(PLAN.maxH) })
+const labelSchema = z.strictObject({ x: gridInt(PLAN.maxW), y: gridInt(PLAN.maxH), text: line(1, 30) })
+const floorSchema = z.strictObject({
+    key: planKey,
+    name: line(1, 40),
+    width: z.number().int().min(PLAN.minW).max(PLAN.maxW),
+    height: z.number().int().min(PLAN.minH).max(PLAN.maxH),
+    tables: z.array(tableSchema).max(PLAN.tables),
+    walls: z.array(wallSchema).max(PLAN.walls),
+    labels: z.array(labelSchema).max(PLAN.labels),
+})
+const floorPlanSchema = z.strictObject({
+    version: z.number().int().min(0),
+    floors: z.array(floorSchema).min(1).max(PLAN.floors),
+})
+
+// Reglas que zod no ve: todo adentro del plano, mesas sin pisarse, nombres
+// únicos en el local (el camarero dice "mesa 4" y tiene que ser una sola)
+function planProblem(floors) {
+    const floorKeys = new Set()
+    const tableKeys = new Set()
+    const labels = new Set()
+    let totalTables = 0
+    for (const f of floors) {
+        if (floorKeys.has(f.key)) return "FLOOR_DUPLICATED"
+        floorKeys.add(f.key)
+        const boxes = []
+        for (const t of f.tables) {
+            if (tableKeys.has(t.key)) return "TABLE_DUPLICATED"
+            tableKeys.add(t.key)
+            const name = t.label.toLowerCase()
+            if (labels.has(name)) return "TABLE_LABEL_DUPLICATED"
+            labels.add(name)
+            if (t.seats > TABLE_SHAPES[t.shape].maxSeats) return "TOO_MANY_SEATS"
+            const { w, h } = tableSize(t)
+            if (t.x + w > f.width || t.y + h > f.height) return "TABLE_OUT_OF_BOUNDS"
+            for (const b of boxes) {
+                if (t.x < b.x + b.w && b.x < t.x + w && t.y < b.y + b.h && b.y < t.y + h) return "TABLES_OVERLAP"
+            }
+            boxes.push({ x: t.x, y: t.y, w, h })
+        }
+        totalTables += f.tables.length
+        for (const w of f.walls) {
+            if (w.x1 > f.width || w.x2 > f.width || w.y1 > f.height || w.y2 > f.height) return "WALL_OUT_OF_BOUNDS"
+            if (w.x1 === w.x2 && w.y1 === w.y2) return "WALL_EMPTY"
+        }
+        for (const l of f.labels) if (l.x > f.width || l.y > f.height) return "LABEL_OUT_OF_BOUNDS"
+    }
+    if (totalTables > PLAN.tables) return "TOO_MANY_TABLES"
+    return null
+}
+
+adminRouter.get("/admin/branches/:branchId/floor-plan", ...ownerGuards, validId("branchId"), async (req, res) => {
+    try {
+        const tenantId = req.tenant.tenantId
+        const branch = await Branch.findOne({ _id: req.params.branchId, tenantId }).select("_id").lean()
+        if (!branch) return res.status(404).json({ code: "NOT_FOUND" })
+        const plan = await FloorPlan.findOne({ tenantId, branchId: branch._id }).select("floors version updatedAt").lean()
+        res.set("Cache-Control", "no-store")
+        return res.status(200).json({
+            floors: plan?.floors || [], version: plan?.version || 0, updatedAt: plan?.updatedAt || null,
+            shapes: TABLE_SHAPES, limits: PLAN,
+        })
+    } catch (error) {
+        console.error("Admin get floor plan 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// Guardar: reemplaza el plano entero, con la clave del dueño y control de
+// versión (si otro lo guardó antes, 409 y no se pisa nada).
+adminRouter.put("/admin/branches/:branchId/floor-plan", ...ownerGuards, validId("branchId"), ownerSign("plano"), async (req, res) => {
+    const parsed = floorPlanSchema.safeParse(req.body)
+    if (!parsed.success) return badRequest(res, parsed.error)
+    const problem = planProblem(parsed.data.floors)
+    if (problem) return res.status(400).json({ code: problem })
+
+    const tenantId = req.tenant.tenantId
+    const { version, floors } = parsed.data
+    try {
+        const branch = await Branch.findOne({ _id: req.params.branchId, tenantId, status: "active" }).select("_id").lean()
+        if (!branch) return res.status(404).json({ code: "NOT_FOUND" })
+
+        let saved
+        if (version === 0) {
+            try {
+                saved = await FloorPlan.create({ tenantId, branchId: branch._id, floors, version: 1, updatedBy: req.user.uid })
+            } catch (error) {
+                if (error?.code === 11000) return res.status(409).json({ code: "PLAN_CHANGED" })
+                throw error
+            }
+        } else {
+            saved = await FloorPlan.findOneAndUpdate(
+                { tenantId, branchId: branch._id, version },
+                { $set: { floors, updatedBy: req.user.uid }, $inc: { version: 1 } },
+                { returnDocument: "after", runValidators: true }
+            ).select("version").lean()
+            if (!saved) return res.status(409).json({ code: "PLAN_CHANGED" })
+        }
+        const tables = floors.reduce((n, f) => n + f.tables.length, 0)
+        await audit(req, "plano", "ok", `plano local ${branch._id}: ${floors.length} plantas, ${tables} mesas`)
+        return res.status(200).json({ version: saved.version })
+    } catch (error) {
+        if (error?.name === "ValidationError") return res.status(400).json({ code: "VALIDATION_ERROR" })
+        console.error("Admin save floor plan 🔴", error?.message)
         return res.status(500).json({ code: "INTERNAL_ERROR" })
     }
 })

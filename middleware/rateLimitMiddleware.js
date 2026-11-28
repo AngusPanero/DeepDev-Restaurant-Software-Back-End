@@ -27,3 +27,5 @@ const loginLimiter = rateLimit({
 })
 
 module.exports = loginLimiter
+// Para los límites propios de los equipos del local (deviceRouter)
+module.exports.clientKey = clientKey
