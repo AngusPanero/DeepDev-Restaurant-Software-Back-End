@@ -5,7 +5,7 @@ const mongoose = require("mongoose");
 // - camarero, cocina y barra NO: trabajan en un dispositivo vinculado del local
 //   y se identifican con su signPin en cada acción.
 // Nunca se borran (romperían la auditoría): se desactivan con active = false.
-const EMPLOYEE_ROLES = ["admin", "encargado", "camarero", "cocina", "barra", "repartidor"];
+const EMPLOYEE_ROLES = ["admin", "encargado", "caja", "camarero", "cocina", "barra", "repartidor"];
 const ROLES_WITH_ACCOUNT = ["admin", "encargado", "repartidor"];
 
 const EmployeeSchema = new mongoose.Schema(

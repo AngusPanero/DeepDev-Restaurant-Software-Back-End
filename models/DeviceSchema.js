@@ -16,6 +16,7 @@ const mongoose = require("mongoose");
 // Cada equipo pertenece a UN local.
 // ─────────────────────────────────────────────────────────────────────────────
 const MAX_PER_BRANCH = 30;
+const DEVICE_KINDS = ["sala", "caja"];
 const B64URL = /^[A-Za-z0-9_-]+$/;
 
 const PublicKeySchema = new mongoose.Schema(
@@ -46,6 +47,9 @@ const DeviceSchema = new mongoose.Schema(
         tenantId: { type: mongoose.Schema.Types.ObjectId, ref: "Tenant", required: true, index: true, immutable: true },
         branchId: { type: mongoose.Schema.Types.ObjectId, ref: "Branch", required: true, index: true, immutable: true },
         name:     { type: String, required: true, trim: true, minlength: 2, maxlength: 60 },
+        // sala = tablets y móviles de camareros · caja = pantalla principal del local
+        // (dashboard de caja: plano + cuenta). En caja solo entran Caja y el dueño.
+        kind:     { type: String, enum: DEVICE_KINDS, default: "sala" },
 
         status: { type: String, enum: ["pending", "active", "revoked"], default: "pending", index: true },
 
@@ -79,4 +83,5 @@ DeviceSchema.index({ credHash: 1 }, { unique: true, partialFilterExpression: { c
 DeviceSchema.index({ tenantId: 1, branchId: 1, name: 1 });
 
 module.exports = mongoose.model("Device", DeviceSchema);
+module.exports.DEVICE_KINDS = DEVICE_KINDS;
 module.exports.MAX_PER_BRANCH = MAX_PER_BRANCH;

@@ -46,13 +46,22 @@ const NONCE_MAX = 50_000
 const SEEN_EVERY_MS = 60 * 1000
 
 const STAFF_IDLE_MS = 10 * 60 * 1000
+// La pantalla de caja queda abierta durante el turno (la usan varios); igual se
+// corta tras 90 min sin uso y a las 12 h. Los cambios de precio piden la clave siempre.
+const CAJA_IDLE_MS = 90 * 60 * 1000
+const idleFor = (device) => (device?.kind === "caja" ? CAJA_IDLE_MS : STAFF_IDLE_MS)
 const STAFF_MAX_MS = 12 * 60 * 60 * 1000
 const MAX_PIN_ATTEMPTS = 5
 const PIN_LOCK_MS = 15 * 60 * 1000
 
 // Quién puede usar un equipo del local y qué módulo necesita
-const DEVICE_ROLES = { camarero: "sala", cocina: "cocina", barra: "cocina", encargado: null, admin: null }
+const DEVICE_ROLES = { camarero: "sala", caja: "sala", cocina: "cocina", barra: "cocina", encargado: null, admin: null }
 const ROLES_WHEN_CLOSED = ["encargado", "admin"]
+// En el equipo de caja entran solo Caja y el dueño; Caja no entra en las tablets de sala
+const CAJA_LOGIN_ROLES = ["caja", "admin"]
+const canUseDevice = (device, role) => (device?.kind === "caja" ? CAJA_LOGIN_ROLES.includes(role) : role !== "caja")
+// Quién puede firmar desde la caja (cargar o mover a su nombre con su clave)
+const SIGNER_ROLES = ["camarero", "encargado", "caja", "admin"]
 
 // ─── Código de emparejamiento ────────────────────────────────────────────────
 // Se guarda solo su HMAC (con el pepper del servidor): con la base filtrada no
@@ -121,7 +130,11 @@ const deny = (res, status, code) => res.status(status).json({ code })
 async function deviceAuth(req, res, next) {
     res.set("Cache-Control", "no-store")
     const cred = req.cookies?.[DEVICE_COOKIE]
-    if (typeof cred !== "string" || cred.length !== 43 || !B64URL.test(cred)) return deny(res, 401, "DEVICE_NOT_PAIRED")
+    if (typeof cred !== "string" || cred.length !== 43 || !B64URL.test(cred)) {
+        // Diagnóstico sin secretos: el navegador no mandó la cookie del equipo
+        console.warn(`Equipo no reconocido 🟠 sin cookie del equipo · ${req.method} ${req.originalUrl}`)
+        return res.status(401).json({ code: "DEVICE_NOT_PAIRED", reason: "NO_COOKIE" })
+    }
 
     const ts = String(req.get("x-device-ts") || "")
     const nonce = String(req.get("x-device-nonce") || "")
@@ -132,10 +145,13 @@ async function deviceAuth(req, res, next) {
 
     try {
         const device = await Device.findOne({ credHash: sha256(cred), status: "active" })
-            .select("tenantId branchId name lastSeenAt +publicKeyJwk +staffSession").lean()
+            .select("tenantId branchId name kind lastSeenAt +publicKeyJwk +staffSession").lean()
         if (!device) {
+            // La cookie llegó pero no es de ningún equipo activo (revocado, borrado o de otra base)
+            const known = await Device.findOne({ credHash: sha256(cred) }).select("status").lean()
+            console.warn(`Equipo no reconocido 🟠 cookie que no coincide con un equipo activo (${known ? known.status : "no existe en la base"})`)
             clearDeviceCookie(res)
-            return deny(res, 401, "DEVICE_NOT_PAIRED")
+            return res.status(401).json({ code: "DEVICE_NOT_PAIRED", reason: known ? "REVOKED" : "UNKNOWN_CREDENTIAL" })
         }
 
         // La firma cubre método, ruta (con query), hora, nonce y el body exacto
@@ -180,14 +196,14 @@ const requireStaff = (roles) => async (req, res, next) => {
     if (!s?.employeeId) return deny(res, 401, "STAFF_LOGIN_REQUIRED")
     const now = Date.now()
     try {
-        if (now > new Date(s.expiresAt).getTime() || now - new Date(s.lastActivityAt).getTime() > STAFF_IDLE_MS) {
+        if (now > new Date(s.expiresAt).getTime() || now - new Date(s.lastActivityAt).getTime() > idleFor(req.device)) {
             await endStaffSession(req.device)
             return deny(res, 401, "STAFF_SESSION_EXPIRED")
         }
         const emp = await Employee.findOne({ _id: s.employeeId, tenantId: req.device.tenantId, active: true })
             .select("name role branchIds").lean()
         const branchOk = emp && (emp.role === "admin" || (emp.branchIds || []).some((b) => String(b) === String(req.device.branchId)))
-        if (!emp || !branchOk || !(emp.role in DEVICE_ROLES)) {
+        if (!emp || !branchOk || !(emp.role in DEVICE_ROLES) || !canUseDevice(req.device, emp.role)) {
             await endStaffSession(req.device)
             return deny(res, 401, "STAFF_SESSION_EXPIRED")
         }
@@ -210,7 +226,61 @@ const requireStaff = (roles) => async (req, res, next) => {
     }
 }
 
+// Clave del empleado con el intento reservado ANTES de verificar (mismo patrón
+// que la firma del dueño): 5 fallos → 423 por 15 min. La usan la entrada al
+// equipo y las acciones con plata (cobrar, anular). Devuelve { ok, employee }
+// o { ok: false, status, body } listo para responder.
+async function checkEmployeePin(employeeId, tenantId, pin) {
+    const now = new Date()
+    await Employee.updateOne({ _id: employeeId, tenantId, pinLockedUntil: { $ne: null, $lte: now } }, { $set: { pinFailedCount: 0, pinLockedUntil: null } })
+    const slot = await Employee.findOneAndUpdate(
+        { _id: employeeId, tenantId, active: true, pinFailedCount: { $lt: MAX_PIN_ATTEMPTS }, $or: [{ pinLockedUntil: null }, { pinLockedUntil: { $lte: now } }] },
+        { $inc: { pinFailedCount: 1 } },
+        { returnDocument: "after" }
+    ).select("+signPinHash pinFailedCount name role").lean()
+
+    if (!slot) {
+        const cur = await Employee.findOne({ _id: employeeId, tenantId }).select("pinLockedUntil").lean()
+        const left = cur?.pinLockedUntil ? Math.max(1, Math.ceil((new Date(cur.pinLockedUntil) - now) / 60000)) : 15
+        return { ok: false, status: 423, body: { code: "PIN_LOCKED", retryAfterMinutes: left } }
+    }
+    const ok = slot.signPinHash ? await verifyPinHash(pin, slot.signPinHash, EMPLOYEE_PIN_REGEX) : false
+    if (!ok) {
+        if (slot.pinFailedCount >= MAX_PIN_ATTEMPTS) {
+            await Employee.updateOne({ _id: employeeId }, { $set: { pinLockedUntil: new Date(Date.now() + PIN_LOCK_MS) } })
+            return { ok: false, status: 423, body: { code: "PIN_LOCKED", retryAfterMinutes: PIN_LOCK_MS / 60000 } }
+        }
+        return { ok: false, status: 401, body: { code: "PIN_INVALID", remaining: MAX_PIN_ATTEMPTS - slot.pinFailedCount } }
+    }
+    await Employee.updateOne({ _id: employeeId }, { $set: { pinFailedCount: 0, pinLockedUntil: null } })
+    return { ok: true, employee: slot }
+}
+
 const badRequest = (res) => res.status(400).json({ code: "VALIDATION_ERROR" })
+
+// Empleados del local que pueden firmar desde la caja (nombre y rol, nada más)
+async function signersForDevice(req) {
+    const list = await Employee.find({
+        tenantId: req.device.tenantId, active: true, role: { $in: SIGNER_ROLES },
+        $or: [{ role: "admin" }, { branchIds: req.device.branchId }],
+    }).select("name role").sort({ role: 1, name: 1 }).limit(200).lean()
+    return list.map((e) => ({ id: String(e._id), name: e.name, role: e.role }))
+}
+
+// Firma de otra persona desde la caja (por ejemplo, un camarero que carga en la
+// pantalla abierta): el empleado tiene que ser de este local, de sala, y su
+// clave pasa por el mismo bloqueo atómico. Devuelve { ok, who } o el error listo.
+async function checkSigner(req, employeeId, pin) {
+    if (typeof employeeId !== "string" || !OBJECT_ID.test(employeeId)) return { ok: false, status: 400, body: { code: "VALIDATION_ERROR" } }
+    const emp = await Employee.findOne({
+        _id: employeeId, tenantId: req.device.tenantId, active: true, role: { $in: SIGNER_ROLES },
+        $or: [{ role: "admin" }, { branchIds: req.device.branchId }],
+    }).select("_id").lean()
+    if (!emp) return { ok: false, status: 401, body: { code: "PIN_INVALID" } }
+    const check = await checkEmployeePin(employeeId, req.device.tenantId, pin)
+    if (!check.ok) return check
+    return { ok: true, who: { id: String(check.employee._id), name: check.employee.name }, role: check.employee.role }
+}
 
 // Empleados que pueden entrar en este equipo (sin datos de más)
 async function staffForDevice(req) {
@@ -226,6 +296,7 @@ async function staffForDevice(req) {
     return list
         .filter((e) => !DEVICE_ROLES[e.role] || modules.includes(DEVICE_ROLES[e.role]))
         .filter((e) => !req.branch.physicallyClosed || ROLES_WHEN_CLOSED.includes(e.role))
+        .filter((e) => canUseDevice(req.device, e.role))
         .map((e) => ({
             id: String(e._id), name: e.name, role: e.role,
             locked: !!(e.pinLockedUntil && new Date(e.pinLockedUntil) > new Date()),
@@ -294,17 +365,19 @@ deviceRouter.get("/device/me", deviceLimiter, deviceAuth, async (req, res) => {
     try {
         const s = req.device.staffSession
         let current = null
-        if (s?.employeeId && Date.now() <= new Date(s.expiresAt).getTime() && Date.now() - new Date(s.lastActivityAt).getTime() <= STAFF_IDLE_MS) {
+        if (s?.employeeId && Date.now() <= new Date(s.expiresAt).getTime() && Date.now() - new Date(s.lastActivityAt).getTime() <= idleFor(req.device)) {
             const emp = await Employee.findOne({ _id: s.employeeId, tenantId: req.device.tenantId, active: true }).select("name role").lean()
-            if (emp && (!req.branch.physicallyClosed || ROLES_WHEN_CLOSED.includes(emp.role))) {
-                current = { id: String(emp._id), name: emp.name, role: emp.role, idleMinutes: STAFF_IDLE_MS / 60000 }
+            if (emp && canUseDevice(req.device, emp.role) && (!req.branch.physicallyClosed || ROLES_WHEN_CLOSED.includes(emp.role))) {
+                current = { id: String(emp._id), name: emp.name, role: emp.role, idleMinutes: idleFor(req.device) / 60000 }
             }
         }
         return res.status(200).json({
-            device: { name: req.device.name },
+            device: { name: req.device.name, kind: req.device.kind || "sala" },
             restaurant: { name: req.restaurant.name },
             branch: { name: req.branch.name, timezone: req.branch.timezone, physicallyClosed: req.branch.physicallyClosed === true },
             staff: await staffForDevice(req),
+            // En caja: quiénes pueden firmar lo que cargan o mueven desde esta pantalla
+            signers: req.device.kind === "caja" ? await signersForDevice(req) : [],
             current,
         })
     } catch (error) {
@@ -334,39 +407,19 @@ deviceRouter.post("/device/staff/login", staffLoginLimiter, deviceAuth, async (r
             $or: [{ role: "admin" }, { branchIds: branchId }],
         }).select("role").lean()
         // Mismo código si no existe, es de otro local o no puede usar equipos
-        if (!base) return deny(res, 401, "PIN_INVALID")
+        if (!base || !canUseDevice(req.device, base.role)) return deny(res, 401, "PIN_INVALID")
         const needed = DEVICE_ROLES[base.role]
         if (needed && !(req.restaurant.modules || []).includes(needed)) return deny(res, 401, "PIN_INVALID")
         if (req.branch.physicallyClosed && !ROLES_WHEN_CLOSED.includes(base.role)) return deny(res, 403, "BRANCH_CLOSED")
 
-        // Mismo patrón que la firma del dueño: el intento se reserva ANTES de verificar
-        await Employee.updateOne({ _id: employeeId, pinLockedUntil: { $ne: null, $lte: now } }, { $set: { pinFailedCount: 0, pinLockedUntil: null } })
-        const slot = await Employee.findOneAndUpdate(
-            { _id: employeeId, tenantId, active: true, pinFailedCount: { $lt: MAX_PIN_ATTEMPTS }, $or: [{ pinLockedUntil: null }, { pinLockedUntil: { $lte: now } }] },
-            { $inc: { pinFailedCount: 1 } },
-            { returnDocument: "after" }
-        ).select("+signPinHash pinFailedCount name role").lean()
-
-        if (!slot) {
-            const cur = await Employee.findById(employeeId).select("pinLockedUntil").lean()
-            const left = cur?.pinLockedUntil ? Math.max(1, Math.ceil((new Date(cur.pinLockedUntil) - now) / 60000)) : 15
-            return res.status(423).json({ code: "PIN_LOCKED", retryAfterMinutes: left })
-        }
-        const ok = slot.signPinHash ? await verifyPinHash(pin, slot.signPinHash, EMPLOYEE_PIN_REGEX) : false
-        if (!ok) {
-            if (slot.pinFailedCount >= MAX_PIN_ATTEMPTS) {
-                await Employee.updateOne({ _id: employeeId }, { $set: { pinLockedUntil: new Date(Date.now() + PIN_LOCK_MS) } })
-                return res.status(423).json({ code: "PIN_LOCKED", retryAfterMinutes: PIN_LOCK_MS / 60000 })
-            }
-            return res.status(401).json({ code: "PIN_INVALID", remaining: MAX_PIN_ATTEMPTS - slot.pinFailedCount })
-        }
-
-        await Employee.updateOne({ _id: employeeId }, { $set: { pinFailedCount: 0, pinLockedUntil: null } })
+        const check = await checkEmployeePin(employeeId, tenantId, pin)
+        if (!check.ok) return res.status(check.status).json(check.body)
+        const slot = check.employee
         await Device.updateOne(
             { _id: req.device._id, status: "active" },
             { $set: { staffSession: { employeeId: slot._id, startedAt: now, lastActivityAt: now, expiresAt: new Date(now.getTime() + STAFF_MAX_MS) } } }
         )
-        return res.status(200).json({ current: { id: String(slot._id), name: slot.name, role: slot.role, idleMinutes: STAFF_IDLE_MS / 60000 } })
+        return res.status(200).json({ current: { id: String(slot._id), name: slot.name, role: slot.role, idleMinutes: idleFor(req.device) / 60000 } })
     } catch (error) {
         console.error("Device staff login 🔴", error?.message)
         return deny(res, 500, "INTERNAL_ERROR")
@@ -416,3 +469,9 @@ module.exports = deviceRouter
 module.exports.pairingHash = pairingHash
 module.exports.forgetKey = forgetKey
 module.exports.STAFF_IDLE_MS = STAFF_IDLE_MS
+// Para tableRouter (mesas y comandas): mismas guardas del equipo
+module.exports.deviceAuth = deviceAuth
+module.exports.requireStaff = requireStaff
+module.exports.deviceLimiter = deviceLimiter
+module.exports.checkEmployeePin = checkEmployeePin
+module.exports.checkSigner = checkSigner

@@ -31,106 +31,21 @@ const { serverCurrency } = Tenant
 const DEVICES_PER_BRANCH = Device.MAX_PER_BRANCH
 const { TABLE_SHAPES, LIMITS: PLAN, tableSize } = FloorPlan
 
-const verifyToken = require("../middleware/authMiddleware")
 const { audit } = require("../middleware/requireSignature")
-const { hashPin, verifyPinHash, isWeakPin, EMPLOYEE_PIN_REGEX } = require("../utils/signPin")
+const { ownerGuards, ownerSign, checkOwnerPin, validId } = require("../middleware/ownerGuard")
+const { line, objectId, badRequest } = require("../utils/validators")
+const { hashPin, isWeakPin, EMPLOYEE_PIN_REGEX } = require("../utils/signPin")
 const { sendPasswordResetEmail, pickLanguage } = require("./contactRouter")
 
-const esProduccion = process.env.NODE_ENV === "production"
-const OBJECT_ID = /^[a-f0-9]{24}$/i
-const MAX_PIN_ATTEMPTS = 5
-const PIN_LOCK_MS = 15 * 60 * 1000
 const FRESH_LOGIN_MS = 10 * 60 * 1000 // primera clave: solo con un login de hace menos de 10 min
 const MAIL_LANG_BY_COUNTRY = { ES: "es-ES", CH: "de-CH", AR: "es-AR" }
 // Qué módulo hace falta para cada rol de personal
-const MODULE_FOR_ROLE = { camarero: "sala", cocina: "cocina", barra: "cocina", repartidor: "delivery", encargado: null }
-const STAFF_ROLES = ["encargado", "camarero", "cocina", "barra", "repartidor"]
-
-// ─── Guardas ──────────────────────────────────────────────────────────────────
-async function loadOwner(req, res, next) {
-    try {
-        const tenantId = req.tenant.tenantId
-        const [owner, tenant] = await Promise.all([
-            Employee.findOne({ tenantId, firebaseUid: req.user.uid, role: "admin", active: true })
-                .select("_id name +signPinHash pinLockedUntil").lean(),
-            Tenant.findOne({ _id: tenantId, status: "active" })
-                .select("name country product modules maxBranches branchCount status").lean(),
-        ])
-        if (!owner || !tenant) return res.status(403).json({ code: "FORBIDDEN" })
-        req.owner = { empId: owner._id, name: owner.name, hasPin: !!owner.signPinHash, pinLockedUntil: owner.pinLockedUntil }
-        req.restaurant = tenant
-        // Para la auditoría (requireSignature.audit lee freshAdmin)
-        req.freshAdmin = { uid: req.user.uid, email: req.user.email || null }
-        next()
-    } catch (error) {
-        console.error("loadOwner 🔴", error?.message)
-        return res.status(500).json({ code: "INTERNAL_ERROR" })
-    }
-}
-const ownerGuards = [verifyToken, verifyToken.requireRole("admin"), loadOwner]
-
-// Clave de firma del dueño. Reserva el intento ANTES de verificar (scrypt es
-// caro y los pedidos pueden venir en paralelo): el sexto pedido simultáneo ya
-// no llega a comparar. Devuelve null si está bien, o la respuesta de error.
-async function checkOwnerPin(req, res, pin, section) {
-    const empId = req.owner.empId
-    const now = new Date()
-    // Bloqueo vencido: se limpia
-    await Employee.updateOne({ _id: empId, pinLockedUntil: { $ne: null, $lte: now } }, { $set: { pinFailedCount: 0, pinLockedUntil: null } })
-
-    const slot = await Employee.findOneAndUpdate(
-        { _id: empId, active: true, pinFailedCount: { $lt: MAX_PIN_ATTEMPTS }, $or: [{ pinLockedUntil: null }, { pinLockedUntil: { $lte: now } }] },
-        { $inc: { pinFailedCount: 1 } },
-        { returnDocument: "after" }
-    ).select("+signPinHash pinFailedCount").lean()
-
-    if (!slot) {
-        const cur = await Employee.findById(empId).select("pinLockedUntil").lean()
-        const left = cur?.pinLockedUntil ? Math.max(1, Math.ceil((new Date(cur.pinLockedUntil) - now) / 60000)) : 15
-        await audit(req, section, "locked")
-        return res.status(423).json({ code: "PIN_LOCKED", retryAfterMinutes: left })
-    }
-    if (!slot.signPinHash) {
-        await Employee.updateOne({ _id: empId, pinFailedCount: { $gt: 0 } }, { $inc: { pinFailedCount: -1 } })
-        return res.status(409).json({ code: "PIN_NOT_SET" })
-    }
-
-    const ok = await verifyPinHash(typeof pin === "string" ? pin : "", slot.signPinHash, EMPLOYEE_PIN_REGEX)
-    if (ok) {
-        await Employee.updateOne({ _id: empId }, { $set: { pinFailedCount: 0, pinLockedUntil: null } })
-        return null
-    }
-    await audit(req, section, "bad_pin")
-    if (slot.pinFailedCount >= MAX_PIN_ATTEMPTS) {
-        await Employee.updateOne({ _id: empId }, { $set: { pinLockedUntil: new Date(Date.now() + PIN_LOCK_MS) } })
-        return res.status(423).json({ code: "PIN_LOCKED", retryAfterMinutes: PIN_LOCK_MS / 60000 })
-    }
-    return res.status(401).json({ code: "PIN_INVALID", remaining: MAX_PIN_ATTEMPTS - slot.pinFailedCount })
-}
-
-// Middleware: lee req.body.pin, lo borra del body y lo verifica
-const ownerSign = (section) => async (req, res, next) => {
-    const pin = req.body?.pin
-    if (req.body) delete req.body.pin
-    try {
-        const error = await checkOwnerPin(req, res, pin, section)
-        if (error) return
-        next()
-    } catch (err) {
-        console.error("ownerSign 🔴", err?.message)
-        return res.status(500).json({ code: "INTERNAL_ERROR" })
-    }
-}
-
-const validId = (param) => (req, res, next) =>
-    OBJECT_ID.test(String(req.params[param] || "")) ? next() : res.status(404).json({ code: "NOT_FOUND" })
+const MODULE_FOR_ROLE = { camarero: "sala", caja: "sala", cocina: "cocina", barra: "cocina", repartidor: "delivery", encargado: null }
+const STAFF_ROLES = ["encargado", "caja", "camarero", "cocina", "barra", "repartidor"]
 
 // ─── Esquemas ─────────────────────────────────────────────────────────────────
-const line = (min, max) =>
-    z.string().trim().min(min).max(max).refine((v) => !/[\u0000-\u001F\u007F]/.test(v), "Caracteres inválidos")
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/
 const YMD = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/
-const objectId = z.string().regex(OBJECT_ID, "ID inválido")
 const pinField = z.string().regex(EMPLOYEE_PIN_REGEX, "La clave tiene 4 a 6 dígitos")
 const emailField = z.string().trim().toLowerCase().max(254).regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, "Email inválido")
 
@@ -204,11 +119,6 @@ const employeeCreateSchema = z.strictObject({
 const employeePatchSchema = z.strictObject({ name: line(2, 80).optional(), branchIds: z.array(objectId).min(1).max(20).optional() })
     .refine((v) => Object.keys(v).length > 0, "Sin cambios")
 
-const badRequest = (res, error) =>
-    res.status(400).json({
-        code: "VALIDATION_ERROR",
-        fields: error.issues.slice(0, 10).map((i) => ({ path: i.path.join("."), message: i.message })),
-    })
 const unique = (list) => [...new Set(list)]
 const hasModule = (req, m) => !m || req.restaurant.modules?.includes(m)
 
@@ -243,7 +153,7 @@ adminRouter.get("/admin/overview", ...ownerGuards, async (req, res) => {
             Branch.find({ tenantId }).select("name address timezone languages physicallyClosed ordering status").sort({ createdAt: 1 }).limit(40).lean(),
             Printer.find({ tenantId }).select("branchId name station model keyPrefix status lastSeenAt lastJobAt failedJobs").sort({ createdAt: 1 }).limit(200).lean(),
             Employee.find({ tenantId }).select("name role branchIds active pinLockedUntil pinUpdatedAt").sort({ role: 1, name: 1 }).limit(500).lean(),
-            Device.find({ tenantId, status: { $ne: "revoked" } }).select("branchId name status pairingExpiresAt pairedAt lastSeenAt").sort({ createdAt: 1 }).limit(600).lean(),
+            Device.find({ tenantId, status: { $ne: "revoked" } }).select("branchId name kind status pairingExpiresAt pairedAt lastSeenAt").sort({ createdAt: 1 }).limit(600).lean(),
         ])
         const r = req.restaurant
         res.set("Cache-Control", "no-store")
@@ -274,7 +184,7 @@ adminRouter.get("/admin/overview", ...ownerGuards, async (req, res) => {
                 pinLocked: !!(e.pinLockedUntil && new Date(e.pinLockedUntil) > new Date()),
             })),
             devices: devices.map((d) => ({
-                id: String(d._id), branchId: String(d.branchId), name: d.name, status: d.status,
+                id: String(d._id), branchId: String(d.branchId), name: d.name, status: d.status, kind: d.kind || "sala",
                 // Un pendiente vencido se muestra como tal: hace falta un código nuevo
                 pairingExpiresAt: d.status === "pending" ? d.pairingExpiresAt : null,
                 pairedAt: d.pairedAt, lastSeenAt: d.lastSeenAt,
@@ -653,6 +563,8 @@ adminRouter.post("/admin/employees/:employeeId/sign-pin", ...ownerGuards, validI
 // ═════════════════════════════════════════════════════════════════════════════
 const PAIRING_TTL_MS = 10 * 60 * 1000
 const deviceNameSchema = z.strictObject({ name: line(2, 60) })
+const deviceCreateSchema = z.strictObject({ name: line(2, 60), kind: z.enum(Device.DEVICE_KINDS).default("sala") })
+const deviceKindSchema = z.strictObject({ kind: z.enum(Device.DEVICE_KINDS) })
 
 // Código de 6 dígitos con crypto (nunca Math.random). Se guarda solo su HMAC;
 // si choca con otro pendiente (índice único) se genera otro.
@@ -677,7 +589,7 @@ async function issuePairingCode(filter, setExtra = {}) {
 // Alta: queda "pendiente" con un código que sirve una vez durante 10 minutos.
 // El código se muestra una sola vez y no se puede volver a leer.
 adminRouter.post("/admin/branches/:branchId/devices", ...ownerGuards, validId("branchId"), ownerSign("equipos"), async (req, res) => {
-    const parsed = deviceNameSchema.safeParse(req.body)
+    const parsed = deviceCreateSchema.safeParse(req.body)
     if (!parsed.success) return badRequest(res, parsed.error)
     const tenantId = req.tenant.tenantId
     try {
@@ -686,7 +598,7 @@ adminRouter.post("/admin/branches/:branchId/devices", ...ownerGuards, validId("b
         const count = await Device.countDocuments({ tenantId, branchId: branch._id, status: { $ne: "revoked" } })
         if (count >= DEVICES_PER_BRANCH) return res.status(409).json({ code: "DEVICE_LIMIT", max: DEVICES_PER_BRANCH })
 
-        const device = await Device.create({ tenantId, branchId: branch._id, name: parsed.data.name, createdBy: req.user.uid })
+        const device = await Device.create({ tenantId, branchId: branch._id, name: parsed.data.name, kind: parsed.data.kind, createdBy: req.user.uid })
         const issued = await issuePairingCode({ _id: device._id, tenantId, status: "pending" })
         await audit(req, "equipos", "ok", `nuevo equipo ${device._id}`)
         res.set("Cache-Control", "no-store")
@@ -722,6 +634,25 @@ adminRouter.patch("/admin/devices/:deviceId", ...ownerGuards, validId("deviceId"
         return res.status(200).json({ ok: true })
     } catch (error) {
         console.error("Admin rename device 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// Cambiar el tipo (sala ↔ caja): cambia quién puede entrar, así que va con la
+// clave del dueño, queda auditado y corta la sesión del empleado que esté adentro.
+adminRouter.post("/admin/devices/:deviceId/kind", ...ownerGuards, validId("deviceId"), ownerSign("equipos"), async (req, res) => {
+    const parsed = deviceKindSchema.safeParse(req.body)
+    if (!parsed.success) return badRequest(res, parsed.error)
+    try {
+        const r = await Device.updateOne(
+            { _id: req.params.deviceId, tenantId: req.tenant.tenantId, status: { $ne: "revoked" } },
+            { $set: { kind: parsed.data.kind, staffSession: null } }
+        )
+        if (!r.matchedCount) return res.status(404).json({ code: "NOT_FOUND" })
+        await audit(req, "equipos", "ok", `equipo ${req.params.deviceId} ahora es ${parsed.data.kind}`)
+        return res.status(200).json({ ok: true })
+    } catch (error) {
+        console.error("Admin device kind 🔴", error?.message)
         return res.status(500).json({ code: "INTERNAL_ERROR" })
     }
 })
