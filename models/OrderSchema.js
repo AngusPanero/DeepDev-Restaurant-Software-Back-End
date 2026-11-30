@@ -41,6 +41,7 @@ const VoidSchema = new mongoose.Schema(
     { _id: false }
 );
 
+const KITCHEN_STATUS = ["nuevo", "preparando", "listo"];
 const PRICE_REASONS = {
     descuento: "Descuento",
     invitacion: "Invitación de la casa",
@@ -113,6 +114,11 @@ const LineSchema = new mongoose.Schema(
         moves:     { type: [MoveSchema], default: [] },
         // Si la línea llegó desde otra mesa
         movedFrom: { type: new mongoose.Schema({ tableKey: String, tableLabel: String }, { _id: false }), default: null },
+        // Estado en cocina / barra (pantalla de comandas): nuevo → preparando → listo
+        kitchen: {
+            type: new mongoose.Schema({ status: { type: String, enum: KITCHEN_STATUS }, at: Date, by: WhoSnap }, { _id: false }),
+            default: null,
+        },
     },
     { _id: true }
 );
@@ -141,3 +147,4 @@ module.exports = mongoose.model("Order", OrderSchema);
 module.exports.LIMITS = LIMITS;
 module.exports.VOID_REASONS = VOID_REASONS;
 module.exports.PRICE_REASONS = PRICE_REASONS;
+module.exports.KITCHEN_STATUS = KITCHEN_STATUS;

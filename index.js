@@ -46,6 +46,7 @@ const adminRouter = require("./routes/adminRouter")
 const deviceRouter = require("./routes/deviceRouter")
 const menuRouter = require("./routes/menuRouter")
 const tableRouter = require("./routes/tableRouter")
+const kitchenRouter = require("./routes/kitchenRouter")
 const { statusRoute, maintenanceGuard } = require("./middleware/maintenance")
 
 const app = express()
@@ -118,6 +119,7 @@ app.use(adminRouter)
 app.use(menuRouter)
 app.use(deviceRouter)
 app.use(tableRouter)
+app.use(kitchenRouter)
 
 app.use((req, res) => {
     res.status(404).json({ code: "NOT_FOUND" })

@@ -128,6 +128,7 @@ const orderOut = (o) => ({
         priceChanges: (l.priceChanges || []).map((c) => ({ fromCents: c.fromCents, toCents: c.toCents, reason: c.reason, at: c.at, by: c.by?.name ?? "" })),
         moves: (l.moves || []).map((m) => ({ qty: m.qty, toTableLabel: m.toTableLabel, at: m.at, by: m.by?.name ?? "" })),
         movedFrom: l.movedFrom ? { tableLabel: l.movedFrom.tableLabel } : null,
+        kitchen: l.kitchen ? { status: l.kitchen.status, at: l.kitchen.at } : null,
     })),
     movedFrom: o.movedFrom ? { tableLabel: o.movedFrom.tableLabel } : null,
 })
@@ -158,9 +159,49 @@ tableRouter.get("/device/tables", ...guards, async (req, res) => {
             planTables(req),
             TableSession.find({ ...scope(req), status: "open" }).select("tableKey tableLabel guests totalCents paidCents openedAt openedBy touchedAt billRequest").limit(300).lean(),
         ])
-        return res.status(200).json({ currency: serverCurrency(), floors, sessions: sessions.map(sessionOut) })
+        // Últimas comandas enviadas (no las que vienen de mover): la caja avisa con sonido las nuevas.
+        // "mine" = la envió este mismo equipo (no suena).
+        const labels = new Map(sessions.map((x) => [String(x._id), x.tableLabel]))
+        const recent = sessions.length
+            ? await Order.find({ ...scope(req), sessionId: { $in: sessions.map((x) => x._id) }, movedFrom: null })
+                .select("_id createdAt sessionId deviceId").sort({ createdAt: -1 }).limit(8).lean()
+            : []
+        const recentOrders = recent.map((o) => ({
+            id: String(o._id), at: o.createdAt, tableLabel: labels.get(String(o.sessionId)) ?? "", mine: String(o.deviceId) === String(req.device._id),
+        }))
+        return res.status(200).json({ currency: serverCurrency(), floors, sessions: sessions.map(sessionOut), recentOrders })
     } catch (error) {
         return fail(res, "Device tables", error)
+    }
+})
+
+// Lo que cocina / barra marcó como listo y todavía no se sirvió, de las mesas de
+// este empleado (las que abrió o las comandas que mandó): el aviso del camarero.
+const READY_WINDOW_MS = 45 * 60 * 1000
+tableRouter.get("/device/ready", ...guards, async (req, res) => {
+    try {
+        const me = new mongoose.Types.ObjectId(req.staff.id)
+        const sessions = await TableSession.find({ ...scope(req), status: "open" }).select("_id tableKey tableLabel openedBy").limit(300).lean()
+        if (!sessions.length) return res.status(200).json({ ready: [] })
+        const mine = new Set(sessions.filter((x) => String(x.openedBy?.id) === String(me)).map((x) => String(x._id)))
+        const label = new Map(sessions.map((x) => [String(x._id), x]))
+        const since = Date.now() - READY_WINDOW_MS
+        const orders = await Order.find({ ...scope(req), sessionId: { $in: sessions.map((x) => x._id) }, "lines.kitchen.status": "listo" })
+            .select("_id sessionId sentBy lines").limit(300).lean()
+        const ready = []
+        for (const o of orders) {
+            if (!mine.has(String(o.sessionId)) && String(o.sentBy?.id) !== String(me)) continue
+            const t = label.get(String(o.sessionId))
+            for (const l of o.lines) {
+                if (l.kitchen?.status !== "listo" || l.served || l.voided || activeQty(l) <= 0 || l.kind === "set") continue
+                if (new Date(l.kitchen.at).getTime() < since) continue
+                ready.push({ id: String(l._id), orderId: String(o._id), tableKey: t.tableKey, tableLabel: t.tableLabel, name: l.name, qty: activeQty(l), at: l.kitchen.at })
+            }
+        }
+        ready.sort((a, b) => new Date(a.at) - new Date(b.at))
+        return res.status(200).json({ ready: ready.slice(0, 60) })
+    } catch (error) {
+        return fail(res, "Device ready", error)
     }
 })
 
@@ -183,6 +224,7 @@ tableRouter.get("/device/menu", ...guards, async (req, res) => {
                 id: String(i._id), categoryId: String(i.categoryId), names: i.names, descriptions: i.descriptions || {},
                 priceCents: i.priceCents, course: i.course, allergens: i.allergens || [], diet: i.diet || {},
                 modifierGroups: i.modifierGroups || [], imageUrl: cloudinary.imageUrl(i.image, "c_fill,w_480,h_360,f_auto,q_auto"),
+                soldOut: (i.soldOutIn || []).some((b) => String(b) === String(branchId)), station: i.station || "cocina",
             })),
             // Menús por pasos: solo con los platos que hoy se pueden pedir; availableNow según días y horario del local
             sets: sets.map((st) => ({
@@ -321,6 +363,8 @@ function priceLines(input, itemsById, langs, setsById) {
         }
         const item = itemsById.get(l.itemId)
         if (!item) return { error: "ITEM_UNAVAILABLE" }
+        // Agotado (lo marcó cocina o barra): no se puede pedir aunque el equipo no se haya enterado todavía
+        if (item.soldOutHere) return { error: "ITEM_SOLD_OUT", itemName: firstName(item.names, langs) }
         const chosen = new Map()
         for (const o of l.options) {
             if (chosen.has(o.groupKey)) return { error: "INVALID_OPTIONS" }
@@ -388,9 +432,10 @@ tableRouter.post("/device/tables/:tableKey/orders", ...guards, validTable, async
         // Un menú fuera de sus días u horario no se puede pedir
         const setsById = new Map(sets.filter((st) => setAvailableNow(st, branch?.timezone)).map((st) => [String(st._id), st]))
         const cats = new Set(activeCats.map((c) => String(c._id)))
-        const itemsById = new Map(items.filter((i) => cats.has(String(i.categoryId))).map((i) => [String(i._id), i]))
+        const itemsById = new Map(items.filter((i) => cats.has(String(i.categoryId)))
+            .map((i) => [String(i._id), { ...i, soldOutHere: (i.soldOutIn || []).some((b) => String(b) === String(branchId)) }]))
         const priced = priceLines(input, itemsById, branch?.languages || [], setsById)
-        if (priced.error) return res.status(409).json({ code: priced.error })
+        if (priced.error) return res.status(409).json({ code: priced.error, ...(priced.itemName ? { itemName: priced.itemName } : {}) })
 
         let order
         try {

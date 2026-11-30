@@ -98,6 +98,9 @@ const MenuItemSchema = new mongoose.Schema(
         image:     { type: ImageSchema, default: null },
         branchIds: { type: [{ type: mongoose.Schema.Types.ObjectId, ref: "Branch" }], default: [] },
         active:    { type: Boolean, default: true },
+        // Agotado en estos locales: lo marca cocina o barra desde su pantalla (por local) y se
+        // desmarca igual. Mientras esté acá, en ese local no se puede pedir.
+        soldOutIn: { type: [{ type: mongoose.Schema.Types.ObjectId, ref: "Branch" }], default: [] },
         position:  { type: Number, default: 0, min: 0 },
         createdBy: { type: String, required: true, immutable: true },
         updatedBy: { type: String, default: null },
