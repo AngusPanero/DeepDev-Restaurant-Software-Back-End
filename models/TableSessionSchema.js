@@ -54,6 +54,9 @@ const TableSessionSchema = new mongoose.Schema(
             default: null,
         },
 
+        // Reserva sentada en esta mesa (con o sin menú especial)
+        reservationId: { type: mongoose.Schema.Types.ObjectId, ref: "Reservation", default: null },
+
         openedBy:  { type: WhoSchema, required: true },
         openedAt:  { type: Date, required: true },
         // Último "sigo armando la comanda" de un equipo: una mesa sin nada cargado se libera sola a los 3 min

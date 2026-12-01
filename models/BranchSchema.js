@@ -96,6 +96,14 @@ const BranchSchema = new mongoose.Schema(
             maxOrdersPer15Min:  { type: Number, min: 1, max: 500, default: null }, // null = sin tope
         },
 
+        // ── Reservas de mesa ─────────────────────────────────────────────────
+        reservations: {
+            durationMin:        { type: Number, min: 30, max: 720, default: 90 },  // duración estimada por defecto
+            specialDurationMin: { type: Number, min: 30, max: 720, default: 180 }, // con menú especial
+            noShowAlertMin:     { type: Number, min: 5, max: 120, default: 20 },   // marca "no llegó" pasados X min
+            keepDays:           { type: Number, min: 1, max: 365, default: 30 },   // días que se guarda (datos personales)
+        },
+
         status: { type: String, enum: ["active", "inactive"], default: "active", index: true },
     },
     { timestamps: true, versionKey: false }

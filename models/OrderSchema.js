@@ -41,7 +41,8 @@ const VoidSchema = new mongoose.Schema(
     { _id: false }
 );
 
-const KITCHEN_STATUS = ["nuevo", "preparando", "listo"];
+// sin_stock = cocina avisa que no hay (le llega al camarero para anularlo o cambiarlo)
+const KITCHEN_STATUS = ["nuevo", "preparando", "listo", "sin_stock"];
 const PRICE_REASONS = {
     descuento: "Descuento",
     invitacion: "Invitación de la casa",
@@ -114,7 +115,20 @@ const LineSchema = new mongoose.Schema(
         moves:     { type: [MoveSchema], default: [] },
         // Si la línea llegó desde otra mesa
         movedFrom: { type: new mongoose.Schema({ tableKey: String, tableLabel: String }, { _id: false }), default: null },
-        // Estado en cocina / barra (pantalla de comandas): nuevo → preparando → listo
+        // Línea del menú especial de una reserva: el cubierto (kind "set"), sus platos
+        // (precio 0) o un extra pedido después. Solo Caja o el dueño la pueden quitar.
+        resRef: {
+            type: new mongoose.Schema(
+                {
+                    reservationId: { type: mongoose.Schema.Types.ObjectId, ref: "Reservation", required: true },
+                    itemKey:       { type: String, maxlength: 24, default: null },
+                    extra:         { type: Boolean, default: false },
+                },
+                { _id: false }
+            ),
+            default: null,
+        },
+        // Estado en cocina / barra (pantalla de comandas): nuevo → preparando → listo (o sin_stock: no hay)
         kitchen: {
             type: new mongoose.Schema({ status: { type: String, enum: KITCHEN_STATUS }, at: Date, by: WhoSnap }, { _id: false }),
             default: null,

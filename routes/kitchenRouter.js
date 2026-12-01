@@ -37,6 +37,7 @@ const RECENT_MS = 2 * 60 * 60 * 1000
 
 const needsCocina = (req, res, next) =>
     (req.restaurant.modules || []).includes("cocina") ? next() : res.status(403).json({ code: "MODULE_REQUIRED", module: "cocina" })
+const { kitchenUpcoming } = require("./reservationRouter")
 const guards = [deviceLimiter, deviceAuth, requireStaff(KITCHEN_ROLES), needsCocina]
 
 const scope = (req) => ({ tenantId: req.device.tenantId, branchId: req.device.branchId })
@@ -127,11 +128,11 @@ const ticketOut = (t) => ({
     merged: t.merged.map((m) => ({ key: m.key, at: new Date(m.at), lines: m.lines })),
 })
 
-// Vista agregada: cuánto hay que hacer de cada plato (lo que no está listo)
+// Vista agregada: cuánto hay que hacer de cada plato (lo que no está listo ni falta)
 function aggregate(tickets) {
     const m = new Map()
     for (const t of tickets) for (const l of [...t.lines, ...t.merged.flatMap((x) => x.lines)]) {
-        if (l.status === "listo") continue
+        if (l.status === "listo" || l.status === "sin_stock") continue
         const k = `${l.name}|${l.options.join(", ")}`
         const cur = m.get(k) ?? { name: l.name, options: l.options, qty: 0 }
         cur.qty += l.qty
@@ -152,10 +153,12 @@ const upsertState = (req, station, key, set) => KitchenTicket.updateOne(
 kitchenRouter.get("/device/kitchen", ...guards, async (req, res) => {
     try {
         const station = stationFor(req, req.query.station)
-        const { tickets, recent } = await buildBoard(req, station)
+        const [{ tickets, recent }, upcoming] = await Promise.all([buildBoard(req, station), kitchenUpcoming(scope(req), station)])
         return res.status(200).json({
             station, canChooseStation: !["cocina", "barra"].includes(req.staff.role),
             tickets: tickets.map(ticketOut), recent: recent.map(ticketOut), aggregate: aggregate(tickets), now: new Date(),
+            // Reservas con menú especial desde 3 h antes (todavía no son comanda: se ven para preparar)
+            upcoming,
         })
     } catch (error) {
         return fail(res, "Kitchen board", error)
@@ -196,6 +199,49 @@ kitchenRouter.post("/device/kitchen/lines/status", ...guards, async (req, res) =
         return res.status(200).json({ ok: true })
     } catch (error) {
         return fail(res, "Kitchen line status", error)
+    }
+})
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  "No hay": un plato ya pedido que no se puede hacer
+// ═════════════════════════════════════════════════════════════════════════════
+// La línea queda "sin_stock" (al camarero le llega el aviso para anularla o
+// cambiarla; la cuenta no se toca: anular es del camarero con su clave y motivo).
+// Con soldOut, el plato además queda agotado en la carta de este local, así no
+// se vuelve a pedir. Se deshace marcando la línea otra vez como "nuevo".
+const outSchema = z.strictObject({
+    station: z.enum(STATIONS).optional(),
+    orderId: z.string().regex(OBJECT_ID),
+    lineId: z.string().regex(OBJECT_ID),
+    soldOut: z.boolean().default(true),
+})
+kitchenRouter.post("/device/kitchen/lines/out", ...guards, async (req, res) => {
+    const parsed = outSchema.safeParse(req.body)
+    if (!parsed.success) return bad(res)
+    const { orderId, lineId, soldOut } = parsed.data
+    try {
+        const station = stationFor(req, parsed.data.station)
+        // Solo una línea que está en el tablero de ESTA estación (ni ajena ni de otro local)
+        const r = await setLineStatus(req, station, [{ orderId, lineId }], "sin_stock")
+        if (r.error) return res.status(404).json({ code: r.error })
+        let soldOutDone = false
+        if (soldOut) {
+            const order = await Order.findOne({ _id: orderId, ...scope(req) }).select("lines._id lines.itemId lines.resRef").lean()
+            const line = order?.lines.find((l) => String(l._id) === lineId)
+            // Un plato creado para una reserva no está en la carta: no hay nada que agotar
+            if (line && !line.resRef?.itemKey) {
+                const { tenantId, branchId } = scope(req)
+                const u = await MenuItem.updateOne(
+                    { _id: line.itemId, tenantId, active: true, station, $or: [{ branchIds: { $size: 0 } }, { branchIds: branchId }] },
+                    { $addToSet: { soldOutIn: branchId } }
+                )
+                soldOutDone = u.matchedCount > 0
+            }
+        }
+        console.info(`No hay · comanda ${orderId} · línea ${lineId}${soldOutDone ? " · agotado en carta" : ""} · por ${req.staff.name}`)
+        return res.status(200).json({ ok: true, soldOut: soldOutDone })
+    } catch (error) {
+        return fail(res, "Kitchen line out", error)
     }
 })
 

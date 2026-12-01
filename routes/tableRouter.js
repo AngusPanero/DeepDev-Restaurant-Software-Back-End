@@ -36,6 +36,8 @@ const Sale = require("../models/SaleSchema")
 const { serverCurrency } = require("../models/TenantSchema")
 const cloudinary = require("../utils/cloudinary")
 const { deviceAuth, requireStaff, deviceLimiter, checkEmployeePin, checkSigner } = require("./deviceRouter")
+const Reservation = require("../models/ReservationSchema")
+const { planReservations, sessionSpecial, priceSpecialLines } = require("./reservationRouter")
 
 const { PAYMENT_METHODS, KEEP_DAYS } = TableSession
 const ORDER_LIMITS = Order.LIMITS
@@ -108,7 +110,8 @@ const branchSetsFilter = (tenantId, branchId) => ({ tenantId, active: true, $or:
 const sessionOut = (s) => s && ({
     id: String(s._id), tableKey: s.tableKey, tableLabel: s.tableLabel, guests: s.guests,
     totalCents: s.totalCents, paidCents: s.paidCents, tipCents: s.tipCents,
-    openedAt: s.openedAt, openedBy: s.openedBy?.name ?? "", touchedAt: s.touchedAt ?? null,
+    openedAt: s.openedAt, openedBy: s.openedBy?.name ?? "", openedById: s.openedBy?.id ? String(s.openedBy.id) : null, touchedAt: s.touchedAt ?? null,
+    reservationId: s.reservationId ? String(s.reservationId) : null,
     idleReleaseMs: IDLE_EMPTY_MS,
     payments: (s.payments || []).map((p) => ({ id: String(p._id), method: p.method, amountCents: p.amountCents, tipCents: p.tipCents, at: p.at, by: p.by?.name ?? "" })),
     billRequest: s.billRequest ? { method: s.billRequest.method ?? null, at: s.billRequest.at, by: s.billRequest.by?.name ?? "", printCount: s.billRequest.printCount || 0 } : null,
@@ -129,6 +132,8 @@ const orderOut = (o) => ({
         moves: (l.moves || []).map((m) => ({ qty: m.qty, toTableLabel: m.toTableLabel, at: m.at, by: m.by?.name ?? "" })),
         movedFrom: l.movedFrom ? { tableLabel: l.movedFrom.tableLabel } : null,
         kitchen: l.kitchen ? { status: l.kitchen.status, at: l.kitchen.at } : null,
+        // Menú especial de una reserva: solo Caja o el dueño lo quitan
+        special: l.resRef ? (l.resRef.extra ? "extra" : "menu") : null,
     })),
     movedFrom: o.movedFrom ? { tableLabel: o.movedFrom.tableLabel } : null,
 })
@@ -142,7 +147,8 @@ async function sweepEmptyTables(req) {
     if (now - (lastSweep.get(key) || 0) < SWEEP_EVERY_MS) return
     lastSweep.set(key, now)
     const cutoff = new Date(now - IDLE_EMPTY_MS)
-    const idle = { status: "open", totalCents: 0, paidCents: 0, openedAt: { $lt: cutoff }, $or: [{ touchedAt: null }, { touchedAt: { $lt: cutoff } }] }
+    // Una reserva sentada no se libera sola (los clientes ya están en la mesa)
+    const idle = { status: "open", totalCents: 0, paidCents: 0, reservationId: null, openedAt: { $lt: cutoff }, $or: [{ touchedAt: null }, { touchedAt: { $lt: cutoff } }] }
     const found = await TableSession.find({ ...scope(req), ...idle }).select("_id tableKey").limit(50).lean()
     for (const t of found) {
         // Si alguna vez tuvo una comanda (aunque se haya anulado) no se toca: queda para liberarla a mano
@@ -157,8 +163,10 @@ tableRouter.get("/device/tables", ...guards, async (req, res) => {
         await sweepEmptyTables(req).catch((e) => console.error("Barrido de mesas vacías 🔴", e?.message))
         const [{ floors }, sessions] = await Promise.all([
             planTables(req),
-            TableSession.find({ ...scope(req), status: "open" }).select("tableKey tableLabel guests totalCents paidCents openedAt openedBy touchedAt billRequest").limit(300).lean(),
+            TableSession.find({ ...scope(req), status: "open" }).select("tableKey tableLabel guests totalCents paidCents openedAt openedBy touchedAt billRequest reservationId").limit(300).lean(),
         ])
+        // Reservas que vienen (desde 3 h antes) y las sentadas: estado de la mesa en el plano
+        const reservations = await planReservations(scope(req), sessions.map((x) => x._id))
         // Últimas comandas enviadas (no las que vienen de mover): la caja avisa con sonido las nuevas.
         // "mine" = la envió este mismo equipo (no suena).
         const labels = new Map(sessions.map((x) => [String(x._id), x.tableLabel]))
@@ -169,7 +177,7 @@ tableRouter.get("/device/tables", ...guards, async (req, res) => {
         const recentOrders = recent.map((o) => ({
             id: String(o._id), at: o.createdAt, tableLabel: labels.get(String(o.sessionId)) ?? "", mine: String(o.deviceId) === String(req.device._id),
         }))
-        return res.status(200).json({ currency: serverCurrency(), floors, sessions: sessions.map(sessionOut), recentOrders })
+        return res.status(200).json({ currency: serverCurrency(), floors, sessions: sessions.map(sessionOut), recentOrders, reservations, now: new Date() })
     } catch (error) {
         return fail(res, "Device tables", error)
     }
@@ -182,24 +190,29 @@ tableRouter.get("/device/ready", ...guards, async (req, res) => {
     try {
         const me = new mongoose.Types.ObjectId(req.staff.id)
         const sessions = await TableSession.find({ ...scope(req), status: "open" }).select("_id tableKey tableLabel openedBy").limit(300).lean()
-        if (!sessions.length) return res.status(200).json({ ready: [] })
+        if (!sessions.length) return res.status(200).json({ ready: [], out: [] })
         const mine = new Set(sessions.filter((x) => String(x.openedBy?.id) === String(me)).map((x) => String(x._id)))
         const label = new Map(sessions.map((x) => [String(x._id), x]))
         const since = Date.now() - READY_WINDOW_MS
-        const orders = await Order.find({ ...scope(req), sessionId: { $in: sessions.map((x) => x._id) }, "lines.kitchen.status": "listo" })
+        const orders = await Order.find({ ...scope(req), sessionId: { $in: sessions.map((x) => x._id) }, "lines.kitchen.status": { $in: ["listo", "sin_stock"] } })
             .select("_id sessionId sentBy lines").limit(300).lean()
         const ready = []
+        const out = [] // "No hay": cocina avisa que un plato pedido no se puede hacer (hasta que se anule)
         for (const o of orders) {
             if (!mine.has(String(o.sessionId)) && String(o.sentBy?.id) !== String(me)) continue
             const t = label.get(String(o.sessionId))
             for (const l of o.lines) {
-                if (l.kitchen?.status !== "listo" || l.served || l.voided || activeQty(l) <= 0 || l.kind === "set") continue
+                if (l.voided || activeQty(l) <= 0 || l.kind === "set") continue
+                const item = { id: String(l._id), orderId: String(o._id), tableKey: t.tableKey, tableLabel: t.tableLabel, name: l.name, qty: activeQty(l), at: l.kitchen?.at }
+                if (l.kitchen?.status === "sin_stock") { out.push({ ...item, by: l.kitchen.by?.name ?? "" }); continue }
+                if (l.kitchen?.status !== "listo" || l.served) continue
                 if (new Date(l.kitchen.at).getTime() < since) continue
-                ready.push({ id: String(l._id), orderId: String(o._id), tableKey: t.tableKey, tableLabel: t.tableLabel, name: l.name, qty: activeQty(l), at: l.kitchen.at })
+                ready.push(item)
             }
         }
         ready.sort((a, b) => new Date(a.at) - new Date(b.at))
-        return res.status(200).json({ ready: ready.slice(0, 60) })
+        out.sort((a, b) => new Date(a.at) - new Date(b.at))
+        return res.status(200).json({ ready: ready.slice(0, 60), out: out.slice(0, 60) })
     } catch (error) {
         return fail(res, "Device ready", error)
     }
@@ -244,8 +257,11 @@ tableRouter.get("/device/tables/:tableKey", ...guards, validTable, async (req, r
         await sweepEmptyTables(req).catch((e) => console.error("Barrido de mesas vacías 🔴", e?.message))
         const session = await openSession(req).lean()
         if (!session) return res.status(200).json({ session: null, orders: [] })
-        const orders = await Order.find({ ...scope(req), sessionId: session._id }).sort({ createdAt: 1 }).limit(200).lean()
-        return res.status(200).json({ session: sessionOut(session), orders: orders.map(orderOut) })
+        const [orders, reservation] = await Promise.all([
+            Order.find({ ...scope(req), sessionId: session._id }).sort({ createdAt: 1 }).limit(200).lean(),
+            sessionSpecial(scope(req), session.reservationId),
+        ])
+        return res.status(200).json({ session: sessionOut(session), orders: orders.map(orderOut), reservation })
     } catch (error) {
         return fail(res, "Device table", error)
     }
@@ -268,7 +284,13 @@ tableRouter.post("/device/tables/:tableKey/open", ...guards, validTable, async (
                 ...scope(req), tableKey: req.params.tableKey, tableLabel: table.label, floorKey: table.floorKey,
                 guests: parsed.data.guests, openedBy: who(req), openedAt: new Date(),
             })
-            return res.status(201).json({ session: sessionOut(s) })
+            // No impide abrir: si hay una reserva en la próxima hora (o ya pasada su hora), se avisa hasta cuándo
+            const soon = await Reservation.findOne({
+                ...scope(req), status: "confirmada", tableKeys: req.params.tableKey,
+                startAt: { $lte: new Date(Date.now() + 60 * 60 * 1000) }, endAt: { $gt: new Date() },
+            }).sort({ startAt: 1 }).select("startAt guests name special.title").lean()
+            const upcoming = soon ? { startAt: soon.startAt, guests: soon.guests, name: soon.name, special: soon.special?.title ?? null } : null
+            return res.status(201).json({ session: sessionOut(s), upcoming })
         } catch (error) {
             if (error?.code === 11000) return res.status(409).json({ code: "TABLE_BUSY" })
             throw error
@@ -303,7 +325,9 @@ const lineSchema = z.strictObject({
     note: cleanText(ORDER_LIMITS.note).optional(),
     hold: z.boolean().optional(), // en espera hasta "marchar"
     set: z.strictObject({ instanceKey: z.string().regex(INSTANCE_KEY), setId: z.string().regex(OBJECT_ID), stepKey: z.string().regex(TABLE_KEY) }).optional(),
-})
+    // Extra del menú especial de la reserva sentada: un plato de ese menú o "cover" (cubierto extra)
+    res: z.strictObject({ itemKey: z.string().regex(TABLE_KEY) }).optional(),
+}).refine((l) => !l.res || (!l.set && !l.options.length), "Extra de reserva")
 // Firma de otra persona desde la caja: { employeeId, pin } (solo en equipos de caja)
 const signerSchema = z.strictObject({ employeeId: z.string().regex(OBJECT_ID), pin: pinSchema })
 const orderSchema = z.strictObject({
@@ -412,7 +436,7 @@ tableRouter.post("/device/tables/:tableKey/orders", ...guards, validTable, async
             return res.status(200).json({ order: orderOut(again), duplicate: true })
         }
 
-        const session = await openSession(req).select("_id billRequest paidCents totalCents").lean()
+        const session = await openSession(req).select("_id billRequest paidCents totalCents reservationId").lean()
         if (!session) return res.status(409).json({ code: "TABLE_NOT_OPEN" })
         // Recibo entregado y nada pagado: avisar antes de sumar (lo valida el back para todos los equipos)
         if (session.billRequest && session.paidCents === 0 && !confirmPending) {
@@ -421,8 +445,19 @@ tableRouter.post("/device/tables/:tableKey/orders", ...guards, validTable, async
         const actor = await actorFor(req, signer)
         if (!actor.ok) return res.status(actor.status).json(actor.body)
 
-        const ids = [...new Set(input.map((l) => l.itemId))]
-        const setIds = [...new Set(input.filter((l) => l.set).map((l) => l.set.setId))]
+        // Extras del menú especial: precio de la reserva sentada en ESTA mesa (si no hay, no se pueden pedir)
+        const resInput = input.filter((l) => l.res)
+        const cartaInput = input.filter((l) => !l.res)
+        let resPriced = { lines: [], total: 0 }
+        if (resInput.length) {
+            const reservation = session.reservationId
+                ? await Reservation.findOne({ _id: session.reservationId, tenantId, branchId, status: "sentada" }).select("special").lean()
+                : null
+            resPriced = priceSpecialLines(resInput, reservation)
+            if (resPriced.error) return res.status(409).json({ code: resPriced.error })
+        }
+        const ids = [...new Set(cartaInput.map((l) => l.itemId))]
+        const setIds = [...new Set(cartaInput.filter((l) => l.set).map((l) => l.set.setId))]
         const [items, branch, activeCats, sets] = await Promise.all([
             MenuItem.find({ _id: { $in: ids }, tenantId, active: true, $or: [{ branchIds: { $size: 0 } }, { branchIds: branchId }] }).lean(),
             Branch.findOne({ _id: branchId, tenantId }).select("languages timezone").lean(),
@@ -434,8 +469,10 @@ tableRouter.post("/device/tables/:tableKey/orders", ...guards, validTable, async
         const cats = new Set(activeCats.map((c) => String(c._id)))
         const itemsById = new Map(items.filter((i) => cats.has(String(i.categoryId)))
             .map((i) => [String(i._id), { ...i, soldOutHere: (i.soldOutIn || []).some((b) => String(b) === String(branchId)) }]))
-        const priced = priceLines(input, itemsById, branch?.languages || [], setsById)
-        if (priced.error) return res.status(409).json({ code: priced.error, ...(priced.itemName ? { itemName: priced.itemName } : {}) })
+        const cartaPriced = cartaInput.length ? priceLines(cartaInput, itemsById, branch?.languages || [], setsById) : { lines: [], total: 0 }
+        if (cartaPriced.error) return res.status(409).json({ code: cartaPriced.error, ...(cartaPriced.itemName ? { itemName: cartaPriced.itemName } : {}) })
+        const priced = { lines: [...cartaPriced.lines, ...resPriced.lines], total: cartaPriced.total + resPriced.total }
+        if (priced.lines.length > ORDER_LIMITS.lines) return bad(res)
 
         let order
         try {
@@ -492,6 +529,8 @@ tableRouter.post("/device/tables/:tableKey/orders/:orderId/lines/:lineId/void", 
         if (!line) return res.status(404).json({ code: "NOT_FOUND" })
         const remaining = activeQty(line)
         if (remaining <= 0) return res.status(409).json({ code: "ALREADY_VOIDED" })
+        // Menú especial de una reserva: solo lo quitan Caja o el dueño (el camarero solo suma)
+        if (line.resRef && !PRICE_ROLES.includes(req.staff.role)) return res.status(403).json({ code: "SPECIAL_NEEDS_DESK" })
 
         const entry = {
             reasonCode, reason: note ? `${VOID_REASONS[reasonCode]}: ${note}` : VOID_REASONS[reasonCode],
@@ -499,7 +538,7 @@ tableRouter.post("/device/tables/:tableKey/orders/:orderId/lines/:lineId/void", 
         }
 
         let amount, marked, undo
-        if (line.kind === "set") {
+        if (line.kind === "set" && !line.resRef) {
             // El menú entero: el menú y sus platos (van en la misma comanda)
             const targets = order.lines.filter((l) => activeQty(l) > 0 && l.setRef?.instanceKey === line.setRef?.instanceKey)
             amount = targets.reduce((n, l) => n + l.unitCents * activeQty(l), 0)
@@ -988,6 +1027,8 @@ tableRouter.post("/device/tables/:tableKey/move", ...guards, validTable, async (
         }))
         const moving = groups.flatMap((g) => g.moving)
         if (!moving.length) return res.status(409).json({ code: "NOTHING_CHANGED" })
+        // El menú especial queda atado a la mesa donde se sentó la reserva
+        if (moving.some((m) => m.line.resRef)) return res.status(409).json({ code: "SPECIAL_NOT_MOVABLE" })
         if (moving.length > ORDER_LIMITS.lines) return res.status(400).json({ code: "VALIDATION_ERROR" })
         const amount = moving.reduce((t, m) => t + m.line.unitCents * m.n, 0)
         if (source.totalCents - amount < source.paidCents) return res.status(409).json({ code: "MOVE_BELOW_PAID" })

@@ -66,6 +66,11 @@ const FloorPlanSchema = new mongoose.Schema(
         floors:    { type: [FloorSchema], default: [] },
         version:   { type: Number, default: 0, min: 0 },
         updatedBy: { type: String, default: null },
+        // Candado de reservas del local: alta o edición de reservas de a una por vez,
+        // así la regla de los 30 min entre reservas de la misma mesa no se rompe con
+        // dos encargados guardando a la vez. Vence solo (por si el proceso se corta).
+        resLockUntil: { type: Date, default: null },
+        resLockId:    { type: String, default: null },
     },
     { timestamps: true, versionKey: false }
 );
