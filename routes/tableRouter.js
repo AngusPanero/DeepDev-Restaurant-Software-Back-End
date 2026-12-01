@@ -138,6 +138,12 @@ const orderOut = (o) => ({
     movedFrom: o.movedFrom ? { tableLabel: o.movedFrom.tableLabel } : null,
 })
 
+// Platos agotados en este local (ids): los equipos los actualizan sin recargar la carta
+async function soldOutIds(sc) {
+    const list = await MenuItem.find({ tenantId: sc.tenantId, soldOutIn: sc.branchId }).select("_id").limit(500).lean()
+    return list.map((i) => String(i._id))
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 //  Lectura: mesas del local y carta disponible
 // ═════════════════════════════════════════════════════════════════════════════
@@ -166,7 +172,7 @@ tableRouter.get("/device/tables", ...guards, async (req, res) => {
             TableSession.find({ ...scope(req), status: "open" }).select("tableKey tableLabel guests totalCents paidCents openedAt openedBy touchedAt billRequest reservationId").limit(300).lean(),
         ])
         // Reservas que vienen (desde 3 h antes) y las sentadas: estado de la mesa en el plano
-        const reservations = await planReservations(scope(req), sessions.map((x) => x._id))
+        const [reservations, soldOut] = await Promise.all([planReservations(scope(req), sessions.map((x) => x._id)), soldOutIds(scope(req))])
         // Últimas comandas enviadas (no las que vienen de mover): la caja avisa con sonido las nuevas.
         // "mine" = la envió este mismo equipo (no suena).
         const labels = new Map(sessions.map((x) => [String(x._id), x.tableLabel]))
@@ -177,7 +183,7 @@ tableRouter.get("/device/tables", ...guards, async (req, res) => {
         const recentOrders = recent.map((o) => ({
             id: String(o._id), at: o.createdAt, tableLabel: labels.get(String(o.sessionId)) ?? "", mine: String(o.deviceId) === String(req.device._id),
         }))
-        return res.status(200).json({ currency: serverCurrency(), floors, sessions: sessions.map(sessionOut), recentOrders, reservations, now: new Date() })
+        return res.status(200).json({ currency: serverCurrency(), floors, sessions: sessions.map(sessionOut), recentOrders, reservations, soldOut, now: new Date() })
     } catch (error) {
         return fail(res, "Device tables", error)
     }
@@ -190,7 +196,7 @@ tableRouter.get("/device/ready", ...guards, async (req, res) => {
     try {
         const me = new mongoose.Types.ObjectId(req.staff.id)
         const sessions = await TableSession.find({ ...scope(req), status: "open" }).select("_id tableKey tableLabel openedBy").limit(300).lean()
-        if (!sessions.length) return res.status(200).json({ ready: [], out: [] })
+        if (!sessions.length) return res.status(200).json({ ready: [], out: [], soldOut: await soldOutIds(scope(req)) })
         const mine = new Set(sessions.filter((x) => String(x.openedBy?.id) === String(me)).map((x) => String(x._id)))
         const label = new Map(sessions.map((x) => [String(x._id), x]))
         const since = Date.now() - READY_WINDOW_MS
@@ -212,7 +218,7 @@ tableRouter.get("/device/ready", ...guards, async (req, res) => {
         }
         ready.sort((a, b) => new Date(a.at) - new Date(b.at))
         out.sort((a, b) => new Date(a.at) - new Date(b.at))
-        return res.status(200).json({ ready: ready.slice(0, 60), out: out.slice(0, 60) })
+        return res.status(200).json({ ready: ready.slice(0, 60), out: out.slice(0, 60), soldOut: await soldOutIds(scope(req)) })
     } catch (error) {
         return fail(res, "Device ready", error)
     }

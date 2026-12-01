@@ -38,6 +38,10 @@ const RECENT_MS = 2 * 60 * 60 * 1000
 const needsCocina = (req, res, next) =>
     (req.restaurant.modules || []).includes("cocina") ? next() : res.status(403).json({ code: "MODULE_REQUIRED", module: "cocina" })
 const { kitchenUpcoming } = require("./reservationRouter")
+// Platos de una estación. Los cargados antes de que existiera "estación" no la tienen: son de cocina
+const stationFilter = (station) => (station === "cocina"
+    ? { $or: [{ station: "cocina" }, { station: { $exists: false } }, { station: null }] }
+    : { station })
 const guards = [deviceLimiter, deviceAuth, requireStaff(KITCHEN_ROLES), needsCocina]
 
 const scope = (req) => ({ tenantId: req.device.tenantId, branchId: req.device.branchId })
@@ -229,10 +233,11 @@ kitchenRouter.post("/device/kitchen/lines/out", ...guards, async (req, res) => {
             const order = await Order.findOne({ _id: orderId, ...scope(req) }).select("lines._id lines.itemId lines.resRef").lean()
             const line = order?.lines.find((l) => String(l._id) === lineId)
             // Un plato creado para una reserva no está en la carta: no hay nada que agotar
+            // (la línea ya se comprobó en el tablero de ESTA estación: el plato es de acá)
             if (line && !line.resRef?.itemKey) {
                 const { tenantId, branchId } = scope(req)
                 const u = await MenuItem.updateOne(
-                    { _id: line.itemId, tenantId, active: true, station, $or: [{ branchIds: { $size: 0 } }, { branchIds: branchId }] },
+                    { _id: line.itemId, tenantId, $or: [{ branchIds: { $size: 0 } }, { branchIds: branchId }] },
                     { $addToSet: { soldOutIn: branchId } }
                 )
                 soldOutDone = u.matchedCount > 0
@@ -242,6 +247,38 @@ kitchenRouter.post("/device/kitchen/lines/out", ...guards, async (req, res) => {
         return res.status(200).json({ ok: true, soldOut: soldOutDone })
     } catch (error) {
         return fail(res, "Kitchen line out", error)
+    }
+})
+
+// Deshacer un "No hay": la línea vuelve a "nuevo" y, con restock, el plato sale de agotados
+const backSchema = z.strictObject({
+    station: z.enum(STATIONS).optional(),
+    orderId: z.string().regex(OBJECT_ID),
+    lineId: z.string().regex(OBJECT_ID),
+    restock: z.boolean().default(true),
+})
+kitchenRouter.post("/device/kitchen/lines/back", ...guards, async (req, res) => {
+    const parsed = backSchema.safeParse(req.body)
+    if (!parsed.success) return bad(res)
+    const { orderId, lineId, restock } = parsed.data
+    try {
+        const station = stationFor(req, parsed.data.station)
+        const r = await setLineStatus(req, station, [{ orderId, lineId }], "nuevo")
+        if (r.error) return res.status(404).json({ code: r.error })
+        let restocked = false
+        if (restock) {
+            const order = await Order.findOne({ _id: orderId, ...scope(req) }).select("lines._id lines.itemId lines.resRef").lean()
+            const line = order?.lines.find((l) => String(l._id) === lineId)
+            if (line && !line.resRef?.itemKey) {
+                const { tenantId, branchId } = scope(req)
+                const u = await MenuItem.updateOne({ _id: line.itemId, tenantId }, { $pull: { soldOutIn: branchId } })
+                restocked = u.matchedCount > 0
+            }
+        }
+        console.info(`Vuelve a haber · comanda ${orderId} · línea ${lineId}${restocked ? " · fuera de agotados" : ""} · por ${req.staff.name}`)
+        return res.status(200).json({ ok: true, restocked })
+    } catch (error) {
+        return fail(res, "Kitchen line back", error)
     }
 })
 
@@ -347,7 +384,7 @@ kitchenRouter.get("/device/kitchen/items", ...guards, async (req, res) => {
         const [branch, cats, items] = await Promise.all([
             Branch.findOne({ _id: branchId, tenantId }).select("languages").lean(),
             MenuCategory.find({ tenantId, active: true }).select("_id names position").sort({ position: 1 }).lean(),
-            MenuItem.find({ tenantId, active: true, station, $or: [{ branchIds: { $size: 0 } }, { branchIds: branchId }] })
+            MenuItem.find({ tenantId, active: true, $and: [stationFilter(station), { $or: [{ branchIds: { $size: 0 } }, { branchIds: branchId }] }] })
                 .select("names categoryId soldOutIn position").sort({ position: 1 }).limit(500).lean(),
         ])
         const langs = branch?.languages || []

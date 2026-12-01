@@ -48,3 +48,4 @@ venv/
 # --- Make Admin ---
 makeAdmin.js
 scripts/seedMenu.js
+scripts/seedOrders.js
