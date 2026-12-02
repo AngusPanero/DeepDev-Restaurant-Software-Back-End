@@ -19,6 +19,67 @@ const COUNTRIES = ["ES", "CH", "AR"];
 const CURRENCY_BY_COUNTRY = { ES: "EUR", CH: "CHF", AR: "ARS" };
 const MAX_BRANCHES = 20; // mismo tope que los locales que entran en el token
 
+// ─── Programa de fidelización (módulo "fidelizacion") ─────────────────────────
+// Lo configura el DUEÑO desde su panel (loyaltyRouter, con su clave de firma);
+// el superadmin solo activa el módulo. Cada función tiene su interruptor.
+// Montos siempre en céntimos y enteros. Las tasas se guardan como enteros para
+// no arrastrar decimales: earnPerUnitCenti = centésimas de punto por cada unidad
+// de moneda (0,5 punto por CHF → 50); pointValueMilli = milésimas de moneda que
+// vale un punto (0,05 CHF → 50). Validado acá Y con zod en el router.
+const intIn = (min, max) => ({ type: Number, min, max, validate: Number.isInteger });
+const nullableInt = (min, max) => ({ type: Number, min, max, default: null, validate: { validator: (v) => v === null || Number.isInteger(v), message: "Entero" } });
+
+// Premio o cupón: un % (con tope opcional), un monto fijo o un producto de la carta
+const RewardSchema = new mongoose.Schema(
+    {
+        type:       { type: String, enum: ["percent", "fixed", "item"], default: "percent" },
+        percent:    { ...intIn(1, 100), default: 10 },
+        capCents:   nullableInt(1, 100_000_00),        // null = sin tope de reintegro
+        fixedCents: { ...intIn(1, 100_000_00), default: 500 },
+        menuItemId: { type: mongoose.Schema.Types.ObjectId, ref: "MenuItem", default: null },
+        itemName:   { type: String, trim: true, maxlength: 80, default: "" }, // foto del nombre al guardar
+    },
+    { _id: false }
+);
+const MailCouponSchema = (extra) => new mongoose.Schema(
+    {
+        enabled:       { type: Boolean, default: false },
+        reward:        { type: RewardSchema, default: () => ({}) },
+        minSpendCents: { ...intIn(0, 100_000_00), default: 0 },
+        ...extra,
+    },
+    { _id: false }
+);
+const LoyaltySchema = new mongoose.Schema(
+    {
+        clubName: { type: String, trim: true, maxlength: 60, default: "" }, // vacío = "Club {nombre}"
+        stamps: {
+            enabled:          { type: Boolean, default: false },
+            target:           { ...intIn(2, 50), default: 10 },
+            minSpendCents:    { ...intIn(0, 100_000_00), default: 0 },
+            reward:           { type: RewardSchema, default: () => ({}) },
+            rewardValidDays:  nullableInt(1, 730),   // null = el premio no vence
+            stampsExpireDays: nullableInt(30, 1095), // null = los sellos no vencen (cuenta desde la última visita)
+        },
+        points: {
+            enabled:            { type: Boolean, default: false },
+            earnPerUnitCenti:   { ...intIn(1, 10_000), default: 100 },   // 1 punto por unidad
+            pointValueMilli:    { ...intIn(1, 100_000), default: 10 },   // 1 punto = 0,01
+            minRedeemPoints:    { ...intIn(1, 1_000_000), default: 100 },
+            maxDiscountPercent: { ...intIn(1, 100), default: 20 },
+            maxDiscountCents:   nullableInt(1, 100_000_00),
+            expireDays:         nullableInt(30, 1095),                   // sin visitas en X días → vencen
+        },
+        coupons: {
+            welcome:  { type: MailCouponSchema({ validDays: { ...intIn(1, 365), default: 30 } }), default: () => ({}) },
+            birthday: { type: MailCouponSchema({ validDays: { ...intIn(1, 60), default: 14 }, daysBefore: { ...intIn(0, 30), default: 3 } }), default: () => ({}) },
+            winback:  { type: MailCouponSchema({ afterDays: { ...intIn(14, 730), default: 60 }, cooldownDays: { ...intIn(30, 730), default: 90 } }), default: () => ({}) },
+        },
+        updatedAt: { type: Date, default: null },
+    },
+    { _id: false }
+);
+
 const TenantSchema = new mongoose.Schema(
     {
         // Siempre "main": con el índice único no puede existir un segundo restaurante
@@ -53,6 +114,11 @@ const TenantSchema = new mongoose.Schema(
         status:         { type: String, enum: ["active", "disabled"], default: "active", index: true },
         disabledReason: { type: String, trim: true, maxlength: 200, default: null },
         disabledAt:     { type: Date, default: null },
+
+        // Programa de fidelización: lo edita el dueño (loyaltyRouter), nunca el alta del superadmin
+        loyalty: { type: LoyaltySchema, default: () => ({}) },
+        // Candado de los procesos programados de fidelización (varias instancias de Render)
+        loyaltyJobLock: { until: { type: Date, default: null }, id: { type: String, default: null } },
 
         createdBy: { type: String, required: true, immutable: true }, // uid del superadmin
     },

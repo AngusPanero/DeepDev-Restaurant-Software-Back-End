@@ -29,6 +29,20 @@ const SaleSchema = new mongoose.Schema(
             tipCents:    { type: Number, default: 0, validate: Number.isInteger },
             at:          { type: Date, required: true },
             byId:        { type: mongoose.Schema.Types.ObjectId, ref: "Employee" },
+            paymentId:   { type: mongoose.Schema.Types.ObjectId, ref: "Payment" },
+        }],
+        // Devoluciones hechas después de cerrar la mesa (las de antes ya bajaron paidCents)
+        refundedCents:    { type: Number, default: 0, min: 0, validate: Number.isInteger },
+        refundedTipCents: { type: Number, default: 0, min: 0, validate: Number.isInteger },
+        refunds: [{
+            _id: false,
+            paymentId:   { type: mongoose.Schema.Types.ObjectId, ref: "Payment" },
+            refundId:    { type: mongoose.Schema.Types.ObjectId },
+            method:      { type: String, enum: ["cash", "card", "qr", "other"] },
+            amountCents: { type: Number, validate: Number.isInteger },
+            tipPartCents: { type: Number, default: 0, validate: Number.isInteger },
+            reason:      { type: String, maxlength: 20 },
+            at:          { type: Date },
         }],
         items: [{
             _id: false,
@@ -38,6 +52,29 @@ const SaleSchema = new mongoose.Schema(
             qty:        { type: Number, validate: Number.isInteger },
             totalCents: { type: Number, validate: Number.isInteger },
         }],
+        // Descuento del club (totalCents ya lo trae restado: bruto = totalCents + discountCents)
+        discountCents: { type: Number, default: 0, min: 0, validate: Number.isInteger },
+        discount: {
+            type: new mongoose.Schema({
+                kind: { type: String, enum: ["coupon", "points"] },
+                couponId: { type: mongoose.Schema.Types.ObjectId, ref: "Coupon" },
+                points: { type: Number, validate: Number.isInteger },
+                label: { type: String, maxlength: 120 },
+            }, { _id: false }),
+            default: null,
+        },
+        // Lo que dio la venta en el club (para recalcular si hay devoluciones después)
+        club: {
+            type: new mongoose.Schema({
+                customerId:    { type: mongoose.Schema.Types.ObjectId, ref: "Customer" },
+                processed:     { type: Boolean, default: false },
+                stampCounted:  { type: Boolean, default: false },
+                pointsEarned:  { type: Number, default: 0, validate: Number.isInteger },
+                earnPerUnitCenti: { type: Number, default: 0, validate: Number.isInteger },
+                minSpendCents: { type: Number, default: 0, validate: Number.isInteger },
+            }, { _id: false }),
+            default: null,
+        },
         staffIds: [{ type: mongoose.Schema.Types.ObjectId, ref: "Employee" }],
         closedBy: { type: mongoose.Schema.Types.ObjectId, ref: "Employee" },
     },

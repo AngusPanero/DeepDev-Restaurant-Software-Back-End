@@ -38,6 +38,10 @@ const cloudinary = require("../utils/cloudinary")
 const { deviceAuth, requireStaff, deviceLimiter, checkEmployeePin, checkSigner } = require("./deviceRouter")
 const Reservation = require("../models/ReservationSchema")
 const { planReservations, sessionSpecial, priceSpecialLines } = require("./reservationRouter")
+const Payment = require("../models/PaymentSchema")
+const { reconcileSession, addEvent, pendingIs } = require("./stripeRouter")
+// Club de fidelización: el cierre suma sellos y puntos (require diferido: loyaltyRouter no depende de este archivo)
+const loyaltyHooks = () => require("./loyaltyRouter")
 
 const { PAYMENT_METHODS, KEEP_DAYS } = TableSession
 const ORDER_LIMITS = Order.LIMITS
@@ -113,7 +117,15 @@ const sessionOut = (s) => s && ({
     openedAt: s.openedAt, openedBy: s.openedBy?.name ?? "", openedById: s.openedBy?.id ? String(s.openedBy.id) : null, touchedAt: s.touchedAt ?? null,
     reservationId: s.reservationId ? String(s.reservationId) : null,
     idleReleaseMs: IDLE_EMPTY_MS,
-    payments: (s.payments || []).map((p) => ({ id: String(p._id), method: p.method, amountCents: p.amountCents, tipCents: p.tipCents, at: p.at, by: p.by?.name ?? "" })),
+    payments: (s.payments || []).map((p) => ({
+        id: String(p._id), method: p.method, amountCents: p.amountCents, tipCents: p.tipCents, at: p.at, by: p.by?.name ?? "",
+        paymentId: p.paymentId ? String(p.paymentId) : null, refundedCents: p.refundedCents || 0,
+    })),
+    pendingCents: s.pendingCents || 0, // QR de Stripe esperando pago
+    // Club: cliente vinculado (solo el nombre corto) y descuento (totalCents ya lo trae restado)
+    club: s.club ? { name: s.club.name || "", linkedBy: s.club.linkedBy?.name ?? "" } : null,
+    discount: s.discount ? { kind: s.discount.kind, label: s.discount.label, amountCents: s.discount.amountCents, points: s.discount.points || 0, by: s.discount.by?.name ?? "" } : null,
+    grossCents: s.totalCents + (s.discount?.amountCents || 0),
     billRequest: s.billRequest ? { method: s.billRequest.method ?? null, at: s.billRequest.at, by: s.billRequest.by?.name ?? "", printCount: s.billRequest.printCount || 0 } : null,
 })
 const orderOut = (o) => ({
@@ -154,7 +166,7 @@ async function sweepEmptyTables(req) {
     lastSweep.set(key, now)
     const cutoff = new Date(now - IDLE_EMPTY_MS)
     // Una reserva sentada no se libera sola (los clientes ya están en la mesa)
-    const idle = { status: "open", totalCents: 0, paidCents: 0, reservationId: null, openedAt: { $lt: cutoff }, $or: [{ touchedAt: null }, { touchedAt: { $lt: cutoff } }] }
+    const idle = { status: "open", totalCents: 0, paidCents: 0, discount: null, reservationId: null, openedAt: { $lt: cutoff }, $or: [{ touchedAt: null }, { touchedAt: { $lt: cutoff } }] }
     const found = await TableSession.find({ ...scope(req), ...idle }).select("_id tableKey").limit(50).lean()
     for (const t of found) {
         // Si alguna vez tuvo una comanda (aunque se haya anulado) no se toca: queda para liberarla a mano
@@ -169,7 +181,7 @@ tableRouter.get("/device/tables", ...guards, async (req, res) => {
         await sweepEmptyTables(req).catch((e) => console.error("Barrido de mesas vacías 🔴", e?.message))
         const [{ floors }, sessions] = await Promise.all([
             planTables(req),
-            TableSession.find({ ...scope(req), status: "open" }).select("tableKey tableLabel guests totalCents paidCents openedAt openedBy touchedAt billRequest reservationId").limit(300).lean(),
+            TableSession.find({ ...scope(req), status: "open" }).select("tableKey tableLabel guests totalCents paidCents openedAt openedBy touchedAt billRequest reservationId discount club").limit(300).lean(),
         ])
         // Reservas que vienen (desde 3 h antes) y las sentadas: estado de la mesa en el plano
         const [reservations, soldOut] = await Promise.all([planReservations(scope(req), sessions.map((x) => x._id)), soldOutIds(scope(req))])
@@ -261,8 +273,13 @@ tableRouter.get("/device/menu", ...guards, async (req, res) => {
 tableRouter.get("/device/tables/:tableKey", ...guards, validTable, async (req, res) => {
     try {
         await sweepEmptyTables(req).catch((e) => console.error("Barrido de mesas vacías 🔴", e?.message))
-        const session = await openSession(req).lean()
+        let session = await openSession(req).lean()
         if (!session) return res.status(200).json({ session: null, orders: [] })
+        // QR vencido sin webhook: se le pregunta a Stripe antes de mostrar la cuenta
+        if (session.pendingCents) {
+            await reconcileSession(session._id).catch((e) => console.error("Conciliar QR 🔴", e?.message))
+            session = (await openSession(req).lean()) || session
+        }
         const [orders, reservation] = await Promise.all([
             Order.find({ ...scope(req), sessionId: session._id }).sort({ createdAt: 1 }).limit(200).lean(),
             sessionSpecial(scope(req), session.reservationId),
@@ -528,8 +545,13 @@ tableRouter.post("/device/tables/:tableKey/orders/:orderId/lines/:lineId/void", 
         const check = await checkEmployeePin(req.staff.id, req.device.tenantId, pin)
         if (!check.ok) return res.status(check.status).json(check.body)
 
-        const session = await openSession(req).select("_id totalCents paidCents").lean()
+        const session = await openSession(req).select("_id totalCents paidCents pendingCents discount").lean()
         if (!session) return res.status(409).json({ code: "TABLE_NOT_OPEN" })
+        // Con un QR esperando pago la cuenta no baja (entre cobrado y pendiente no se puede pasar del total)
+        if (session.pendingCents) return res.status(409).json({ code: "PAYMENT_PENDING" })
+        // Con un descuento del club aplicado la cuenta no baja: se calculó sobre este total
+        // (y un cupón de producto paga justamente una línea). Primero se quita el descuento.
+        if (session.discount) return res.status(409).json({ code: "DISCOUNT_APPLIED" })
         const order = await Order.findOne({ _id: req.params.orderId, ...scope(req), sessionId: session._id }).lean()
         const line = order?.lines.find((l) => String(l._id) === req.params.lineId)
         if (!line) return res.status(404).json({ code: "NOT_FOUND" })
@@ -583,7 +605,7 @@ tableRouter.post("/device/tables/:tableKey/orders/:orderId/lines/:lineId/void", 
 
         // La cuenta solo baja si lo cobrado no cambió en el medio
         const updated = await TableSession.findOneAndUpdate(
-            { _id: session._id, status: "open", paidCents: { $lte: session.totalCents - amount } },
+            { _id: session._id, status: "open", pendingCents: pendingIs(0), discount: null, paidCents: { $lte: session.totalCents - amount } },
             { $inc: { totalCents: -amount } },
             { returnDocument: "after" }
         ).lean()
@@ -601,9 +623,13 @@ tableRouter.post("/device/tables/:tableKey/orders/:orderId/lines/:lineId/void", 
 // ═════════════════════════════════════════════════════════════════════════════
 //  Cobrar (parcial o total) — clave del empleado
 // ═════════════════════════════════════════════════════════════════════════════
+// Efectivo, datáfono propio del local ("card") u otro. El QR de Stripe va por stripeRouter
+// (lo confirma Stripe, no el equipo): acá no se acepta "qr".
+const MANUAL_METHODS = PAYMENT_METHODS.filter((m) => m !== "qr")
 const paySchema = z.strictObject({
     clientOpId: z.string().regex(UUID),
-    method: z.enum(PAYMENT_METHODS),
+    method: z.enum(MANUAL_METHODS),
+    reference: z.string().trim().max(40).regex(/^[\p{L}\p{N} ._/#-]*$/u).optional().default(""), // nº de operación del datáfono
     amountCents: z.number().int().min(1).max(99_999_999),
     tipCents: z.number().int().min(0).max(MAX_TIP_CENTS).default(0),
     // true = "Cobrar y liberar mesa": si con este cobro queda todo pago, se cierra en el mismo paso
@@ -614,9 +640,9 @@ const paySchema = z.strictObject({
 tableRouter.post("/device/tables/:tableKey/pay", ...guards, validTable, async (req, res) => {
     const parsed = paySchema.safeParse(req.body)
     if (!parsed.success) return bad(res)
-    const { clientOpId, method, amountCents, tipCents, release, pin } = parsed.data
+    const { clientOpId, method, reference, amountCents, tipCents, release, pin } = parsed.data
     try {
-        const session = await openSession(req).select("_id totalCents paidCents payments.clientOpId").lean()
+        const session = await openSession(req).select("_id tableKey tableLabel totalCents paidCents pendingCents payments.clientOpId").lean()
         if (!session) return res.status(409).json({ code: "TABLE_NOT_OPEN" })
         if ((session.payments || []).some((p) => p.clientOpId === clientOpId)) {
             const s = await TableSession.findById(session._id).lean()
@@ -625,31 +651,51 @@ tableRouter.post("/device/tables/:tableKey/pay", ...guards, validTable, async (r
         const check = await checkEmployeePin(req.staff.id, req.device.tenantId, pin)
         if (!check.ok) return res.status(check.status).json(check.body)
 
-        if (session.paidCents + amountCents > session.totalCents) {
-            return res.status(409).json({ code: "AMOUNT_EXCEEDS_DUE", dueCents: Math.max(0, session.totalCents - session.paidCents) })
-        }
+        const pending = session.pendingCents || 0
+        const due = Math.max(0, session.totalCents - session.paidCents - pending)
+        if (amountCents > due) return res.status(409).json({ code: "AMOUNT_EXCEEDS_DUE", dueCents: due })
         // Liberar solo si este cobro completa la cuenta (si no, no se cobra nada)
         if (release && session.paidCents + amountCents < session.totalCents) {
             return res.status(409).json({ code: "NOT_FULLY_PAID", dueCents: session.totalCents - session.paidCents })
         }
-        // Atómico: el total no cambió, lo cobrado no se pasa y el mismo cobro no entra dos veces
+        // 1) Registro permanente del cobro (antes de tocar la mesa: si algo falla, queda constancia)
+        let payment
+        try {
+            payment = await Payment.create({
+                ...scope(req), sessionId: session._id, tableKey: session.tableKey, tableLabel: session.tableLabel,
+                method, provider: "manual", status: "pending", currency: serverCurrency(), amountCents, tipCents, reference,
+                clientOpId, createdBy: who(req), deviceId: req.device._id,
+                events: [{ type: "created", at: new Date(), note: `registrado por ${req.staff.name}` }],
+            })
+        } catch (error) {
+            if (error?.code === 11000) return res.status(409).json({ code: "DUPLICATE_OPERATION" })
+            throw error
+        }
+        // 2) Atómico: el total y lo pendiente no cambiaron, lo cobrado no se pasa y el mismo cobro no entra dos veces
+        const entryId = new mongoose.Types.ObjectId()
         const updated = await TableSession.findOneAndUpdate(
             {
-                _id: session._id, status: "open", totalCents: session.totalCents,
-                paidCents: { $lte: session.totalCents - amountCents }, "payments.clientOpId": { $ne: clientOpId },
+                _id: session._id, status: "open", totalCents: session.totalCents, pendingCents: pendingIs(pending),
+                paidCents: { $lte: session.totalCents - pending - amountCents }, "payments.clientOpId": { $ne: clientOpId },
             },
             {
-                $push: { payments: { method, amountCents, tipCents, at: new Date(), by: who(req), clientOpId } },
+                $push: { payments: { _id: entryId, method, amountCents, tipCents, at: new Date(), by: who(req), clientOpId, paymentId: payment._id, reference, refundedCents: 0 } },
                 $inc: { paidCents: amountCents, tipCents },
             },
             { returnDocument: "after" }
         ).lean()
-        if (!updated) return res.status(409).json({ code: "TABLE_CHANGED" })
+        if (!updated) {
+            await Payment.updateOne({ _id: payment._id, status: "pending" }, { $set: { status: "failed" } })
+            await addEvent(payment._id, "failed", "la mesa cambió en el medio: no se cobró")
+            return res.status(409).json({ code: "TABLE_CHANGED" })
+        }
+        // 3) Cobrado
+        await Payment.updateOne({ _id: payment._id }, { $set: { status: "succeeded", paidAt: new Date(), applied: true, sessionPaymentId: entryId } })
         if (release && updated.totalCents > 0 && updated.paidCents >= updated.totalCents) {
             const done = await finalizeSession(req, updated)
             // El cobro ya quedó guardado; si el cierre choca con otro cambio, la mesa sigue abierta
             if (done.status !== 200) return res.status(201).json({ session: sessionOut(updated), released: false, code: done.body.code })
-            return res.status(201).json({ session: sessionOut(updated), released: true, saleId: done.body.saleId })
+            return res.status(201).json({ session: sessionOut(updated), released: true, saleId: done.body.saleId, club: done.body.club ?? null })
         }
         return res.status(201).json({ session: sessionOut(updated), released: false })
     } catch (error) {
@@ -694,7 +740,9 @@ async function finalizeSession(req, session) {
             ...scope(req), sessionId: session._id, channel: "sala", tableLabel: session.tableLabel, guests: session.guests,
             currency: serverCurrency(), openedAt: session.openedAt, closedAt,
             totalCents: session.totalCents, paidCents: session.paidCents, tipCents: session.tipCents, voidedCents: voided,
-            payments: (session.payments || []).map((p) => ({ method: p.method, amountCents: p.amountCents, tipCents: p.tipCents, at: p.at, byId: p.by.id })),
+            discountCents: session.discount?.amountCents || 0,
+            discount: session.discount ? { kind: session.discount.kind, couponId: session.discount.couponId || undefined, points: session.discount.points || 0, label: session.discount.label } : null,
+            payments: (session.payments || []).map((p) => ({ method: p.method, amountCents: p.amountCents, tipCents: p.tipCents, at: p.at, byId: p.by.id, paymentId: p.paymentId || undefined })),
             items: [...byItem.values()], staffIds: [...staff], closedBy: req.staff.id,
         })
     } catch (error) {
@@ -712,7 +760,21 @@ async function finalizeSession(req, session) {
         return { status: 409, body: { code: "TABLE_CHANGED" } }
     }
     await Order.updateMany({ sessionId: session._id }, { $set: { expireAt } })
-    return { status: 200, body: { ok: true, saleId: String(sale._id) } }
+    // Los cobros quedan atados a su venta (las devoluciones posteriores van a la venta)
+    await Payment.updateMany({ sessionId: session._id, tenantId: session.tenantId }, { $set: { saleId: sale._id } })
+    // Club: canjea el cupón y suma sello y puntos con lo cobrado. Si falla, la mesa ya
+    // está cerrada igual (el proceso programado concilia los cupones que queden colgados).
+    let club = null
+    if (closed.club || closed.discount) {
+        try {
+            await loyaltyHooks().onSessionClosed(closed, sale._id)
+            const after = await Sale.findById(sale._id).select("club").lean()
+            if (after?.club) club = { stamp: !!after.club.stampCounted, points: after.club.pointsEarned || 0 }
+        } catch (error) {
+            console.error("Club · cierre de mesa 🔴", error?.message)
+        }
+    }
+    return { status: 200, body: { ok: true, saleId: String(sale._id), club } }
 }
 
 const closeSchema = z.strictObject({ pin: pinSchema })
@@ -723,7 +785,8 @@ tableRouter.post("/device/tables/:tableKey/close", ...guards, validTable, async 
     try {
         const session = await openSession(req).lean()
         if (!session) return res.status(409).json({ code: "TABLE_NOT_OPEN" })
-        if (session.totalCents <= 0) return res.status(409).json({ code: "NOTHING_TO_CLOSE" })
+        // Con un cupón que cubre todo (un café de regalo) el total queda en 0 y se cierra igual
+        if (session.totalCents <= 0 && !session.discount) return res.status(409).json({ code: "NOTHING_TO_CLOSE" })
         if (session.paidCents < session.totalCents) return res.status(409).json({ code: "NOT_FULLY_PAID", dueCents: session.totalCents - session.paidCents })
         const check = await checkEmployeePin(req.staff.id, req.device.tenantId, parsed.data.pin)
         if (!check.ok) return res.status(check.status).json(check.body)
@@ -847,6 +910,10 @@ async function buildReceipt(req, session, printedAt) {
         printedAt, printedBy: req.staff.name, printCount: session.billRequest?.printCount || 0,
         copy: (session.billRequest?.printCount || 0) > 1,
         lines: receiptLines(orders),
+        // Descuento del club (uno solo): subtotal − descuento = total
+        subtotalCents: session.totalCents + (session.discount?.amountCents || 0),
+        discount: session.discount ? { label: session.discount.label, amountCents: session.discount.amountCents } : null,
+        clubName: session.club?.name || "",
         totalCents: session.totalCents, paidCents: session.paidCents, dueCents: Math.max(0, session.totalCents - session.paidCents),
         payments: (session.payments || []).map((p) => ({ method: p.method, amountCents: p.amountCents })),
     }
@@ -857,7 +924,7 @@ tableRouter.get("/device/tables/:tableKey/receipt", ...guards, validTable, async
     try {
         const session = await openSession(req).lean()
         if (!session) return res.status(409).json({ code: "TABLE_NOT_OPEN" })
-        if (session.totalCents <= 0) return res.status(409).json({ code: "NOTHING_TO_PRINT" })
+        if (session.totalCents <= 0 && !session.discount) return res.status(409).json({ code: "NOTHING_TO_PRINT" })
         return res.status(200).json({ receipt: await buildReceipt(req, session, session.billRequest?.printedAt ?? new Date()), session: sessionOut(session) })
     } catch (error) {
         return fail(res, "Device receipt view", error)
@@ -871,7 +938,7 @@ tableRouter.post("/device/tables/:tableKey/receipt", ...guards, validTable, asyn
         const now = new Date()
         // Atómico: marca "esperando cobro" (conserva el método si ya lo dijeron) y suma una impresión.
         // Dos casos: no había pedido de cuenta (se crea) o ya había (solo suma la impresión).
-        const base = { ...scope(req), tableKey: req.params.tableKey, status: "open", totalCents: { $gt: 0 } }
+        const base = { ...scope(req), tableKey: req.params.tableKey, status: "open", $or: [{ totalCents: { $gt: 0 } }, { discount: { $ne: null } }] }
         const session = await TableSession.findOneAndUpdate({ ...base, billRequest: null },
             { $set: { billRequest: { method: null, at: now, by: who(req), printedAt: now, printCount: 1 } } }, { returnDocument: "after" }).lean()
             || await TableSession.findOneAndUpdate({ ...base, billRequest: { $ne: null } },
@@ -910,8 +977,12 @@ tableRouter.post("/device/tables/:tableKey/orders/:orderId/lines/:lineId/price",
         const check = await checkEmployeePin(req.staff.id, req.device.tenantId, pin)
         if (!check.ok) return res.status(check.status).json(check.body)
 
-        const session = await openSession(req).select("_id totalCents paidCents").lean()
+        const session = await openSession(req).select("_id totalCents paidCents pendingCents discount").lean()
         if (!session) return res.status(409).json({ code: "TABLE_NOT_OPEN" })
+        // Con un QR esperando pago la cuenta no baja (entre cobrado y pendiente no se puede pasar del total)
+        if (session.pendingCents) return res.status(409).json({ code: "PAYMENT_PENDING" })
+        // Descuento del club aplicado: los descuentos no se acumulan y se calculó sobre este total
+        if (session.discount) return res.status(409).json({ code: "DISCOUNT_APPLIED" })
         const order = await Order.findOne({ _id: req.params.orderId, ...scope(req), sessionId: session._id }).lean()
         const line = order?.lines.find((l) => String(l._id) === req.params.lineId)
         if (!line) return res.status(404).json({ code: "NOT_FOUND" })
@@ -934,7 +1005,7 @@ tableRouter.post("/device/tables/:tableKey/orders/:orderId/lines/:lineId/price",
         ).lean()
         if (!marked) return res.status(409).json({ code: "TABLE_CHANGED" })
         const updated = await TableSession.findOneAndUpdate(
-            { _id: session._id, status: "open", paidCents: { $lte: session.totalCents + delta } },
+            { _id: session._id, status: "open", discount: null, ...(delta < 0 ? { pendingCents: pendingIs(0) } : {}), paidCents: { $lte: session.totalCents + delta } },
             { $inc: { totalCents: delta } },
             { returnDocument: "after" }
         ).lean()
@@ -989,8 +1060,10 @@ tableRouter.post("/device/tables/:tableKey/move", ...guards, validTable, async (
         const { map } = await planTables(req)
         const target = map.get(toTableKey)
         if (!target || !map.get(fromKey)) return res.status(404).json({ code: "NOT_FOUND" })
-        const source = await openSession(req).select("_id totalCents paidCents tableLabel").lean()
+        const source = await openSession(req).select("_id totalCents paidCents pendingCents tableLabel discount").lean()
         if (!source) return res.status(409).json({ code: "TABLE_NOT_OPEN" })
+        // Con descuento del club la cuenta de origen no baja (se calculó sobre este total)
+        if (source.discount) return res.status(409).json({ code: "DISCOUNT_APPLIED" })
 
         // Mesa destino abierta: se confirma antes (con consumo o abierta sin nada). Antes de pedir la clave.
         let dest = await TableSession.findOne({ ...scope(req), tableKey: toTableKey, status: "open" }).select("_id totalCents").lean()
@@ -1038,6 +1111,7 @@ tableRouter.post("/device/tables/:tableKey/move", ...guards, validTable, async (
         if (moving.length > ORDER_LIMITS.lines) return res.status(400).json({ code: "VALIDATION_ERROR" })
         const amount = moving.reduce((t, m) => t + m.line.unitCents * m.n, 0)
         if (source.totalCents - amount < source.paidCents) return res.status(409).json({ code: "MOVE_BELOW_PAID" })
+        if (source.pendingCents) return res.status(409).json({ code: "PAYMENT_PENDING" })
 
         // Cuenta destino: la abierta o una nueva (índice único: si otro la abre a la vez, se usa esa)
         let opened = false
@@ -1055,7 +1129,7 @@ tableRouter.post("/device/tables/:tableKey/move", ...guards, validTable, async (
 
         // 1) Baja la cuenta de origen (solo si lo cobrado sigue entrando)
         const src = await TableSession.findOneAndUpdate(
-            { _id: source._id, status: "open", paidCents: { $lte: source.totalCents - amount } },
+            { _id: source._id, status: "open", pendingCents: pendingIs(0), discount: null, paidCents: { $lte: source.totalCents - amount } },
             { $inc: { totalCents: -amount } }, { returnDocument: "after" }
         ).lean()
         if (!src) { await dropOpened(); return res.status(409).json({ code: "TABLE_CHANGED" }) }
@@ -1124,15 +1198,16 @@ tableRouter.post("/device/tables/:tableKey/move", ...guards, validTable, async (
 // ═════════════════════════════════════════════════════════════════════════════
 tableRouter.post("/device/tables/:tableKey/cancel", ...guards, validTable, async (req, res) => {
     try {
-        const session = await openSession(req).select("_id totalCents paidCents").lean()
+        const session = await openSession(req).select("_id totalCents paidCents discount").lean()
         if (!session) return res.status(409).json({ code: "TABLE_NOT_OPEN" })
-        if (session.totalCents > 0 || session.paidCents > 0) return res.status(409).json({ code: "TABLE_HAS_CONSUMPTION" })
+        // Un descuento que deja el total en 0 no es "sin consumo": se cierra, no se libera
+        if (session.totalCents > 0 || session.paidCents > 0 || session.discount) return res.status(409).json({ code: "TABLE_HAS_CONSUMPTION" })
         const hasOrders = await Order.countDocuments({ sessionId: session._id })
         const expireAt = keepUntil()
         const r = hasOrders
             // Todo anulado: queda registro 30 días de lo que se anuló
-            ? await TableSession.updateOne({ _id: session._id, status: "open", totalCents: 0, paidCents: 0 }, { $set: { status: "cancelled", closedAt: new Date(), closedBy: who(req), expireAt } })
-            : await TableSession.deleteOne({ _id: session._id, status: "open", totalCents: 0, paidCents: 0 })
+            ? await TableSession.updateOne({ _id: session._id, status: "open", totalCents: 0, paidCents: 0, discount: null }, { $set: { status: "cancelled", closedAt: new Date(), closedBy: who(req), expireAt } })
+            : await TableSession.deleteOne({ _id: session._id, status: "open", totalCents: 0, paidCents: 0, discount: null })
         if (!(r.matchedCount || r.deletedCount)) return res.status(409).json({ code: "TABLE_CHANGED" })
         if (hasOrders) await Order.updateMany({ sessionId: session._id }, { $set: { expireAt } })
         return res.status(200).json({ ok: true })

@@ -48,6 +48,9 @@ const menuRouter = require("./routes/menuRouter")
 const tableRouter = require("./routes/tableRouter")
 const kitchenRouter = require("./routes/kitchenRouter")
 const reservationRouter = require("./routes/reservationRouter")
+const stripeRouter = require("./routes/stripeRouter")
+const loyaltyRouter = require("./routes/loyaltyRouter")
+const loyaltyJobs = require("./jobs/loyaltyJobs")
 const { statusRoute, maintenanceGuard } = require("./middleware/maintenance")
 
 const app = express()
@@ -96,8 +99,10 @@ app.use(cors({
     allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "X-Device-Ts", "X-Device-Nonce", "X-Device-Sig"]
 }))
 
-// TODO (Angus): cuando sumemos los webhooks de Stripe / Mercado Pago, su ruta va
-// ACÁ, antes de express.json(), con express.raw(): la firma se verifica sobre el body crudo.
+// ─── Webhook de Stripe ────────────────────────────────────────────────────────
+// ACÁ, antes de express.json(): la firma se verifica sobre el body crudo (express.raw).
+// Antes del modo mantenimiento también: Stripe tiene que poder avisar pagos siempre.
+app.post("/stripe/webhook", ...stripeRouter.webhook)
 
 // Express 5 ya trae el parser de JSON: body-parser no hace falta.
 // En /device se guarda además el body crudo: la firma del equipo se verifica
@@ -122,6 +127,8 @@ app.use(deviceRouter)
 app.use(tableRouter)
 app.use(kitchenRouter)
 app.use(reservationRouter)
+app.use(stripeRouter)
+app.use(loyaltyRouter)
 
 app.use((req, res) => {
     res.status(404).json({ code: "NOT_FOUND" })
@@ -149,4 +156,6 @@ process.on("unhandledRejection", (reason) => {
 
 app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server listening🟢`)
+    // Club de fidelización: cumpleaños, "te extrañamos" y vencimientos (cada 30 min, una instancia a la vez)
+    loyaltyJobs.start()
 })

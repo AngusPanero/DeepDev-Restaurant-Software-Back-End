@@ -61,6 +61,9 @@ const getClientIp = (req) => {
     return req.ip || null;
 };
 
+// Contraseña: misma regla en el registro y al cambiarla (10+, mayúscula, número y símbolo)
+const PASSWORD_RE = /^(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]{10,}$/;
+
 // Cuenta de DeepDev (superadmin o la claim admin de makeAdmin.js)
 const isPrivileged = (claims) => claims?.admin === true || claims?.role === "superadmin";
 
@@ -195,6 +198,39 @@ function notifyExistingAccount(email, language) {
     }, "register-existing");
 }
 
+// ─── Cloudflare Turnstile (anti-bot del registro) ────────────────────────────
+// El token lo genera el widget del formulario y se valida ACÁ contra Cloudflare
+// (el front no decide nada). En producción sin TURNSTILE_SECRET el registro se
+// rechaza (fail closed). En local sin la variable se deja pasar con un aviso;
+// con las claves de prueba de Cloudflare se prueba el circuito completo.
+const TURNSTILE_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+let turnstileWarned = false;
+async function verifyTurnstile(token, req) {
+    const secret = String(process.env.TURNSTILE_SECRET || "").trim();
+    if (!secret) {
+        if (esProduccion) {
+            console.error("TURNSTILE_SECRET sin configurar: registro rechazado 🔴");
+            return false;
+        }
+        if (!turnstileWarned) { console.warn("TURNSTILE_SECRET vacío: el registro no valida captcha (solo fuera de producción) 🟠"); turnstileWarned = true; }
+        return true;
+    }
+    if (typeof token !== "string" || token.length < 10 || token.length > 2048) return false;
+    try {
+        const body = new URLSearchParams({ secret, response: token });
+        const ip = getClientIp(req);
+        if (ip) body.set("remoteip", ip);
+        const { data } = await axios.post(TURNSTILE_URL, body.toString(), {
+            headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 8000,
+        });
+        return data?.success === true;
+    } catch (error) {
+        // Cloudflare no respondió: no se crea la cuenta (mejor reintentar que dejar pasar bots)
+        console.error("Turnstile no respondió 🔴", error?.code || error?.message);
+        return false;
+    }
+}
+
 // ─── POST /register ───────────────────────────────────────────────────────────
 // Misma respuesta (201) exista o no la cuenta: no sirve para averiguar mails.
 authRouter.post("/register", loginLimiter, async (req, res) => {
@@ -203,13 +239,12 @@ authRouter.post("/register", loginLimiter, async (req, res) => {
     const language = pickLanguage(req.body?.language)
     const created201 = { message: `User created successfully! 🟢` }
 
-    const regex = /^(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]{10,}$/;
     try {
         if (!isValidEmail(email) || typeof password !== "string") {
             return res.status(400).json({ message: "All fields are required to create an user! 🔴" })
         }
 
-        if (!regex.test(password)) {
+        if (!PASSWORD_RE.test(password)) {
             return res.status(400).json({ message: "Password does not meet security requirements! 🔴" });
         }
 
@@ -217,6 +252,11 @@ authRouter.post("/register", loginLimiter, async (req, res) => {
         // se saltea con Postman, así que la condición la pone el servidor.
         if (req.body?.acceptedLegal !== true) {
             return res.status(400).json({ code: "auth/legal-required", message: "Legal documents must be accepted! 🔴" });
+        }
+
+        // Captcha: antes de tocar Firebase (un bot no llega a crear cuentas ni a mandar mails)
+        if (!(await verifyTurnstile(req.body?.turnstileToken, req))) {
+            return res.status(400).json({ code: "auth/captcha-failed", message: "Captcha verification failed 🔴" });
         }
 
         // Sin pre-chequeo con getUserByEmail: si el email existe, Firebase lo dice
@@ -690,4 +730,121 @@ authRouter.post("/security/verify-superadmin-access", adminMiddleware.zoneEntry,
 // No lee la cookie, así que nunca banea una cuenta.
 authRouter.post("/security/admin-visit", adminMiddleware.zoneVisit);
 
+// ═══════════════════════════════════════════════════════════════════════════════
+//  CUENTA DEL USUARIO: confirmar con la contraseña, cambiarla y borrar la cuenta
+// ═══════════════════════════════════════════════════════════════════════════════
+// Las acciones sensibles de la cuenta (borrarla, cambiar la contraseña, dejar de
+// recibir mails desde el dashboard) piden la contraseña otra vez: con una sesión
+// robada (una compu abierta) no alcanza. Se valida contra Firebase con el email
+// del TOKEN (nunca del body) y el uid que devuelve tiene que ser el mismo.
+// Intentos: el mismo bloqueo atómico del login, con su propio contador
+// (5 fallos → 15 min), así no se bloquea el login de la cuenta.
+// Devuelve true si está bien; si no, ya respondió.
+// Límite propio de las acciones de cuenta (aparte del de login/registro)
+const { rateLimit } = require("express-rate-limit")
+const accountLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: "draft-8", legacyHeaders: false,
+    keyGenerator: loginLimiter.clientKey, message: { code: "TOO_MANY_REQUESTS" },
+})
+
+async function confirmPassword(req, res, password) {
+    const email = normalizeEmail(req.user?.email);
+    if (!isValidEmail(email)) { res.status(403).json({ code: "FORBIDDEN" }); return false; }
+    if (typeof password !== "string" || !password || password.length > 200) {
+        res.status(400).json({ code: "auth/password-required" });
+        return false;
+    }
+    const slot = await reserveAttempt("reauth-failed", email, MAX_FAILED_ATTEMPTS, LOCK_MS, req);
+    if (!slot.ok) {
+        res.status(429).json({ code: "auth/too-many-attempts", retryAfterMinutes: slot.retryAfterMinutes });
+        return false;
+    }
+    try {
+        const { data } = await axios.post(
+            `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${process.env.FIREBASE_API_KEY}`,
+            { email, password, returnSecureToken: false },
+            { timeout: FIREBASE_TIMEOUT_MS }
+        );
+        if (data?.localId !== req.user.uid) {
+            res.status(401).json({ code: "auth/wrong-password", attemptsLeft: Math.max(0, MAX_FAILED_ATTEMPTS - slot.attempts) });
+            return false;
+        }
+    } catch (firebaseError) {
+        const errorCode = firebaseError.response?.data?.error?.message?.split(" ")[0];
+        if (["INVALID_PASSWORD", "INVALID_LOGIN_CREDENTIALS", "EMAIL_NOT_FOUND", "USER_DISABLED", "INVALID_EMAIL"].includes(errorCode)) {
+            // Acá el "te quedan X" no delata nada: la persona ya tiene sesión en esta cuenta
+            res.status(401).json({ code: "auth/wrong-password", attemptsLeft: Math.max(0, MAX_FAILED_ATTEMPTS - slot.attempts) });
+            return false;
+        }
+        if (errorCode === "TOO_MANY_ATTEMPTS_TRY_LATER") {
+            res.status(429).json({ code: "auth/too-many-attempts", retryAfterMinutes: LOCK_MINUTES });
+            return false;
+        }
+        throw firebaseError;
+    }
+    await resetAttempts("reauth-failed", email);
+    return true;
+}
+
+// ─── POST /account/change-password ────────────────────────────────────────────
+// Contraseña actual + nueva. Después se cierran TODAS las sesiones (también las
+// de otros dispositivos) y hay que volver a entrar. La del superadmin no se
+// cambia desde la web (solo por script), igual que el reset.
+authRouter.post("/account/change-password", accountLimiter, verifyToken, async (req, res) => {
+    const { currentPassword, newPassword } = req.body || {};
+    if (Object.keys(req.body || {}).some((k) => !["currentPassword", "newPassword"].includes(k))) {
+        return res.status(400).json({ code: "VALIDATION_ERROR" });
+    }
+    if (isPrivileged(req.user)) return res.status(403).json({ code: "FORBIDDEN" });
+    if (typeof newPassword !== "string" || !PASSWORD_RE.test(newPassword)) {
+        return res.status(400).json({ code: "auth/weak-password" });
+    }
+    if (newPassword === currentPassword) return res.status(400).json({ code: "auth/same-password" });
+    try {
+        if (!(await confirmPassword(req, res, currentPassword))) return;
+        await auth.updateUser(req.user.uid, { password: newPassword });
+        await auth.revokeRefreshTokens(req.user.uid); // afuera en todos lados
+        await Audit.create({
+            uid: req.user.uid, email: req.user.email, event: "password-change",
+            ip: getClientIp(req), userAgent: String(req.headers["user-agent"] || "").slice(0, 500),
+        }).catch(() => {});
+        res.clearCookie("idToken", COOKIE_BASE);
+        return res.status(200).json({ ok: true, reloginRequired: true });
+    } catch (error) {
+        if (error?.code === "auth/invalid-password") return res.status(400).json({ code: "auth/weak-password" });
+        console.error("Cambio de contraseña 🔴", error?.code || error?.message);
+        return res.status(500).json({ code: "INTERNAL_ERROR" });
+    }
+});
+
+// ─── POST /account/delete ─────────────────────────────────────────────────────
+// Borrar la cuenta (RGPD / Apple): solo clientes. Pide la contraseña y que
+// confirm sea true. Anula su ficha del club (sin datos personales), borra el
+// usuario de Firebase y cierra la sesión. Las constancias legales se conservan
+// (prueba del consentimiento). Si tiene un cupón aplicado en una mesa abierta, espera.
+authRouter.post("/account/delete", accountLimiter, verifyToken, verifyToken.requireRole("cliente"), async (req, res) => {
+    const body = req.body || {};
+    if (body.confirm !== true || Object.keys(body).some((k) => !["password", "confirm"].includes(k))) {
+        return res.status(400).json({ code: "VALIDATION_ERROR" });
+    }
+    if (isPrivileged(req.user)) return res.status(403).json({ code: "FORBIDDEN" });
+    try {
+        if (!(await confirmPassword(req, res, body.password))) return;
+        // require diferido: loyaltyRouter también usa este archivo (confirmPassword)
+        const forgot = await require("./loyaltyRouter").forgetCustomer(req.user.uid);
+        if (!forgot.ok) return res.status(409).json({ code: forgot.code });
+        await auth.deleteUser(req.user.uid);
+        await Audit.create({
+            uid: req.user.uid, email: req.user.email, event: "account-delete",
+            ip: getClientIp(req), userAgent: String(req.headers["user-agent"] || "").slice(0, 500),
+        }).catch(() => {});
+        res.clearCookie("idToken", COOKIE_BASE);
+        return res.status(200).json({ ok: true });
+    } catch (error) {
+        console.error("Borrar cuenta 🔴", error?.code || error?.message);
+        return res.status(500).json({ code: "INTERNAL_ERROR" });
+    }
+});
+
 module.exports = authRouter
+module.exports.confirmPassword = confirmPassword

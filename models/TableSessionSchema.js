@@ -24,6 +24,10 @@ const PaymentSchema = new mongoose.Schema(
         at:          { type: Date, required: true },
         by:          { type: WhoSchema, required: true },
         clientOpId:  { type: String, required: true, maxlength: 64 },
+        // Registro permanente del cobro (Payment) y lo devuelto de este renglón
+        paymentId:     { type: mongoose.Schema.Types.ObjectId, ref: "Payment", default: null },
+        refundedCents: { type: Number, default: 0, min: 0, validate: Number.isInteger },
+        reference:     { type: String, maxlength: 40, default: "" },
     },
     { _id: true }
 );
@@ -42,6 +46,9 @@ const TableSessionSchema = new mongoose.Schema(
         paidCents:  { type: Number, default: 0, min: 0, validate: Number.isInteger },
         tipCents:   { type: Number, default: 0, min: 0, validate: Number.isInteger },
         payments:   { type: [PaymentSchema], default: [] },
+        // Importe de QR de Stripe esperando que el cliente pague: reservado para que
+        // entre lo cobrado y lo pendiente nunca se pase del total
+        pendingCents: { type: Number, default: 0, min: 0, validate: Number.isInteger },
         // "Pidió la cuenta": la mesa espera que le cobren con este método (pinta la mesa de otro color)
         billRequest: {
             // method puede faltar: al imprimir el recibo la mesa queda "esperando cobro" sin método todavía
@@ -50,6 +57,36 @@ const TableSessionSchema = new mongoose.Schema(
                 at: Date, by: WhoSchema,
                 printedAt: { type: Date, default: null },
                 printCount: { type: Number, default: 0, min: 0, validate: Number.isInteger },
+            }, { _id: false }),
+            default: null,
+        },
+
+        // ── Club de fidelización ──────────────────────────────────────────────
+        // Cliente vinculado con su QR (uno por mesa). La visita y los puntos los
+        // suma el servidor al CERRAR la mesa pagada, nunca el camarero a mano.
+        club: {
+            type: new mongoose.Schema({
+                customerId: { type: mongoose.Schema.Types.ObjectId, ref: "Customer", required: true },
+                name:       { type: String, maxlength: 80 },  // "Ana G." (lo que ve el personal)
+                linkedAt:   { type: Date, required: true },
+                linkedBy:   { type: WhoSchema, required: true },
+            }, { _id: false }),
+            default: null,
+        },
+        // Descuento de la cuenta: UNO solo (cupón o puntos, nunca los dos ni dos cupones).
+        // totalCents ya viene con el descuento restado: el bruto es totalCents + amountCents.
+        // Así todo lo demás (cobrar, QR de Stripe, cerrar) sigue comparando contra totalCents.
+        discount: {
+            type: new mongoose.Schema({
+                kind:        { type: String, enum: ["coupon", "points"], required: true },
+                couponId:    { type: mongoose.Schema.Types.ObjectId, ref: "Coupon", default: null },
+                points:      { type: Number, min: 0, default: 0, validate: Number.isInteger },
+                label:       { type: String, maxlength: 120 },
+                amountCents: { type: Number, required: true, min: 1, validate: Number.isInteger },
+                // Cupón de producto: la línea que paga (no se puede anular mientras esté aplicado)
+                line: { type: new mongoose.Schema({ orderId: mongoose.Schema.Types.ObjectId, lineId: mongoose.Schema.Types.ObjectId }, { _id: false }), default: null },
+                at:          { type: Date, required: true },
+                by:          { type: WhoSchema, required: true },
             }, { _id: false }),
             default: null,
         },
@@ -71,7 +108,9 @@ const TableSessionSchema = new mongoose.Schema(
 TableSessionSchema.index({ branchId: 1, tableKey: 1 }, { unique: true, partialFilterExpression: { status: "open" }, name: "una_cuenta_abierta_por_mesa" });
 TableSessionSchema.index({ tenantId: 1, branchId: 1, status: 1 });
 TableSessionSchema.index({ "payments.clientOpId": 1 }, { sparse: true });
+TableSessionSchema.index({ "payments.paymentId": 1 }, { sparse: true });
 TableSessionSchema.index({ expireAt: 1 }, { expireAfterSeconds: 0 });
+TableSessionSchema.index({ "club.customerId": 1 }, { sparse: true });
 
 module.exports = mongoose.model("TableSession", TableSessionSchema);
 module.exports.PAYMENT_METHODS = PAYMENT_METHODS;

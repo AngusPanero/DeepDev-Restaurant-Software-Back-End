@@ -3,6 +3,7 @@
 //
 // - POST /contact            → el brief del formulario de Contact.tsx llega al mail de DeepDev
 // - sendVerificationEmail()  → lo usa authRouter: link de Firebase (Admin SDK) enviado por SMTP
+// - sendPaymentReceipt()     → lo usa stripeRouter: confirmación al cliente que pagó con el QR
 //
 // .env / Render:
 //   EMAIL_FROM         cuenta que envía (ej: contact@deepdevstudio.com)
@@ -127,7 +128,11 @@ const lineButton = (href, text) =>
 
 const rule = `<tr><td style="padding:0;"><div style="height:1px;line-height:1px;font-size:1px;background:${C.line};">&nbsp;</div></td></tr>`
 
-const layout = ({ lang, docTitle, preheader, body, footNote }) => `<!doctype html>
+// brand: nombre que va arriba (por defecto DeepDev). footLine: última línea del pie.
+// Los dos llegan YA escapados (los arma quien llama con escapeHtml).
+const DEEPDEV_BRAND = `Deep<span style="color:${C.blue};">Dev</span>`
+const DEEPDEV_FOOT = `DeepDev Studio · Buenos Aires · Madrid · Zürich · <a href="https://www.deepdev.com.ar" style="color:${C.muted};text-decoration:none;">deepdev.com.ar</a>`
+const layout = ({ lang, docTitle, preheader, body, footNote, brand = DEEPDEV_BRAND, footLine = DEEPDEV_FOOT }) => `<!doctype html>
 <html lang="${lang}">
 <head>
 <meta charset="utf-8">
@@ -147,7 +152,7 @@ const layout = ({ lang, docTitle, preheader, body, footNote }) => `<!doctype htm
 <tr><td align="center" style="padding:32px 12px;">
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;background:${C.navy};">
     <tr><td class="dd-pad" style="padding:36px 44px 28px;">
-      <span style="font-family:${DISPLAY};font-size:20px;font-weight:600;letter-spacing:-0.7px;color:${C.white};">Deep<span style="color:${C.blue};">Dev</span></span>
+      <span style="font-family:${DISPLAY};font-size:20px;font-weight:600;letter-spacing:-0.7px;color:${C.white};">${brand}</span>
     </td></tr>
     <tr><td class="dd-pad" style="padding:0 44px;">
       <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">${rule}</table>
@@ -158,7 +163,7 @@ const layout = ({ lang, docTitle, preheader, body, footNote }) => `<!doctype htm
     </td></tr>
     <tr><td class="dd-pad" style="padding:22px 44px 36px;">
       <p style="margin:0 0 6px;font-family:${SANS};font-size:13px;line-height:1.5;color:${C.faint};">${footNote}</p>
-      <p style="margin:0;font-family:${SANS};font-size:13px;line-height:1.5;color:${C.faint};">DeepDev Studio · Buenos Aires · Madrid · Zürich · <a href="https://www.deepdev.com.ar" style="color:${C.muted};text-decoration:none;">deepdev.com.ar</a></p>
+      <p style="margin:0;font-family:${SANS};font-size:13px;line-height:1.5;color:${C.faint};">${footLine}</p>
     </td></tr>
   </table>
 </td></tr>
@@ -484,6 +489,275 @@ async function sendSuperadminLoginAlert(email, { ip, userAgent, country } = {}) 
 }
 
 /* ═════════════════════════════════════════════════════════════════════════════
+   CONFIRMACIÓN DE PAGO (la usa stripeRouter cuando Stripe confirma un QR)
+   Le llega al cliente que pagó. El email sale de Stripe Checkout (lo carga el
+   cliente al pagar) y NO se guarda en la base: se usa solo para este envío.
+   Se manda una sola vez por cobro (stripeRouter la llama al pasar a "pagado").
+   ═════════════════════════════════════════════════════════════════════════════ */
+const RECEIPT_TEXTS = {
+    "es-AR": {
+        subject: (r) => `Recibimos tu pago — ${r}`, preheader: "Gracias por tu visita.", label: "Pago recibido",
+        title: "Gracias, tu pago está confirmado.", text: (r) => `Este es el comprobante de tu pago en ${r}. No hace falta que hagas nada más.`,
+        rows: { place: "Lugar", table: "Mesa", amount: "Importe", tip: "Propina", total: "Total pagado", date: "Fecha", method: "Forma de pago", ref: "Referencia" },
+        method: "Tarjeta o billetera (Stripe)", tableWord: "Mesa",
+        note: "Este mail es un comprobante de pago, no una factura. Si necesitás factura, pedila en el local.",
+        foot: "Recibís este mail porque pagaste con el QR de la mesa y dejaste este email en el pago.",
+    },
+    "es-ES": {
+        subject: (r) => `Hemos recibido tu pago — ${r}`, preheader: "Gracias por tu visita.", label: "Pago recibido",
+        title: "Gracias, tu pago está confirmado.", text: (r) => `Este es el justificante de tu pago en ${r}. No tienes que hacer nada más.`,
+        rows: { place: "Local", table: "Mesa", amount: "Importe", tip: "Propina", total: "Total pagado", date: "Fecha", method: "Forma de pago", ref: "Referencia" },
+        method: "Tarjeta o monedero (Stripe)", tableWord: "Mesa",
+        note: "Este email es un justificante de pago, no una factura. Si necesitas factura, pídela en el local.",
+        foot: "Recibes este email porque has pagado con el QR de la mesa y has indicado esta dirección en el pago.",
+    },
+    "de-CH": {
+        subject: (r) => `Zahlung erhalten — ${r}`, preheader: "Vielen Dank für Ihren Besuch.", label: "Zahlung erhalten",
+        title: "Vielen Dank, Ihre Zahlung ist bestätigt.", text: (r) => `Dies ist der Beleg für Ihre Zahlung bei ${r}. Sie müssen nichts weiter tun.`,
+        rows: { place: "Lokal", table: "Tisch", amount: "Betrag", tip: "Trinkgeld", total: "Bezahlt", date: "Datum", method: "Zahlungsart", ref: "Referenz" },
+        method: "Karte oder Wallet (Stripe)", tableWord: "Tisch",
+        note: "Diese E-Mail ist ein Zahlungsbeleg, keine Rechnung. Eine Rechnung erhalten Sie auf Wunsch im Lokal.",
+        foot: "Sie erhalten diese E-Mail, weil Sie per QR-Code am Tisch bezahlt und diese Adresse angegeben haben.",
+    },
+    en: {
+        subject: (r) => `Payment received — ${r}`, preheader: "Thank you for your visit.", label: "Payment received",
+        title: "Thank you, your payment is confirmed.", text: (r) => `This is the receipt for your payment at ${r}. There's nothing else you need to do.`,
+        rows: { place: "Venue", table: "Table", amount: "Amount", tip: "Tip", total: "Total paid", date: "Date", method: "Payment method", ref: "Reference" },
+        method: "Card or wallet (Stripe)", tableWord: "Table",
+        note: "This email is a payment receipt, not an invoice. If you need an invoice, please ask at the venue.",
+        foot: "You're receiving this email because you paid with the table QR code and entered this address at checkout.",
+    },
+}
+const LOCALES = { "es-AR": "es-AR", "es-ES": "es-ES", "de-CH": "de-CH", en: "en-GB" }
+
+/**
+ * Comprobante de pago para el cliente (no factura). Nunca lanza: devuelve { sent }.
+ * stripeRouter la llama SIN await: el webhook no espera al SMTP.
+ * @param {{ to: string, language?: string, restaurant: string, branch?: string, tableLabel?: string,
+ *           amountCents: number, tipCents?: number, currency: string, paidAt?: Date, timezone?: string, reference: string }} p
+ */
+async function sendPaymentReceipt(p) {
+    try {
+        const to = singleLine(asString(p?.to) ?? "").toLowerCase()
+        if (!to || to.length > LIMITS.email || !EMAIL_RE.test(to)) return { sent: false, invalid: true }
+        if (!Number.isInteger(p.amountCents) || p.amountCents <= 0) return { sent: false, invalid: true }
+        const lang = pickLanguage(p.language)
+        const t = RECEIPT_TEXTS[lang]
+        // Todo lo que viene de la base pasa a una línea y sin caracteres de control (asunto y HTML)
+        const restaurant = oneLine(p.restaurant, 120) || "Restaurante"
+        const place = [restaurant, oneLine(p.branch, 80)].filter(Boolean).join(" · ")
+        const tip = Number.isInteger(p.tipCents) && p.tipCents > 0 ? p.tipCents : 0
+        const currency = ["EUR", "CHF", "ARS"].includes(p.currency) ? p.currency : "EUR"
+        const money = (c) => new Intl.NumberFormat(LOCALES[lang], { style: "currency", currency }).format(c / 100)
+        let when
+        try {
+            when = new Intl.DateTimeFormat(LOCALES[lang], { dateStyle: "long", timeStyle: "short", timeZone: p.timezone || "UTC" }).format(p.paidAt || new Date())
+        } catch {
+            when = new Intl.DateTimeFormat(LOCALES[lang], { dateStyle: "long", timeStyle: "short" }).format(p.paidAt || new Date())
+        }
+        const rows = [
+            [t.rows.place, place],
+            ...(p.tableLabel ? [[t.rows.table, `${t.tableWord} ${oneLine(p.tableLabel, 12)}`]] : []),
+            ...(tip ? [[t.rows.amount, money(p.amountCents)], [t.rows.tip, money(tip)]] : []),
+            [t.rows.total, money(p.amountCents + tip)],
+            [t.rows.date, when],
+            [t.rows.method, t.method],
+            [t.rows.ref, oneLine(p.reference, 40)],
+        ]
+        const row = (num, key, value, accent) => `
+      <tr><td style="padding:14px 0;border-top:1px solid ${C.line};">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+          <td width="150" valign="top" style="font-family:${SANS};font-size:13px;line-height:1.5;font-weight:500;color:${C.muted};">
+            <span style="color:${C.blue};">${num}</span>&nbsp;&nbsp;${escapeHtml(key)}
+          </td>
+          <td valign="top" style="font-family:${DISPLAY};font-size:17px;line-height:1.4;font-weight:500;letter-spacing:-0.2px;color:${accent ? C.blue : C.white};">${escapeHtml(value)}</td>
+        </tr></table>
+      </td></tr>`
+        const body = `
+    <tr><td class="dd-pad dd-h1" style="padding:40px 44px 8px;">
+      ${label("01", t.label)}
+      ${title(t.title)}
+    </td></tr>
+    <tr><td class="dd-pad" style="padding:24px 44px 8px;">
+      ${paragraph(escapeHtml(t.text(restaurant)))}
+    </td></tr>
+    <tr><td class="dd-pad" style="padding:12px 44px 8px;">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+        ${rows.map(([k, v], i) => row(String(i + 1).padStart(2, "0"), k, v, k === t.rows.total)).join("")}
+      </table>
+    </td></tr>
+    <tr><td class="dd-pad" style="padding:20px 44px 32px;">
+      ${paragraph(escapeHtml(t.note), C.faint)}
+    </td></tr>`
+        const subject = singleLine(t.subject(restaurant))
+        const text = [t.title, "", t.text(restaurant), "", ...rows.map(([k, v]) => `${k}: ${v}`), "", t.note].join("\n")
+        await transporter.sendMail({
+            // Remitente: la cuenta de la instalación, con el nombre del restaurante
+            from: { name: restaurant.replace(/["<>]/g, "").slice(0, 60), address: EMAIL_FROM },
+            to,
+            subject,
+            html: layout({
+                lang, docTitle: subject, preheader: t.preheader, body, footNote: escapeHtml(t.foot),
+                brand: escapeHtml(restaurant),
+                footLine: `${escapeHtml(place)} · Stripe`,
+            }),
+            text,
+        })
+        return { sent: true }
+    } catch (error) {
+        // Sin el email del cliente en el log: solo código del error
+        console.error("❌ [mail] Error enviando comprobante de pago:", error?.code, error?.responseCode)
+        return { sent: false }
+    }
+}
+
+/* ═════════════════════════════════════════════════════════════════════════════
+   CLUB DE FIDELIZACIÓN (los usa loyaltyRouter y loyaltyJobs)
+   - sendClubCoupon: aviso de un cupón nuevo (bienvenida, cumpleaños, te
+     extrañamos, premio de sellos). Solo a socios con los mails activos
+     (aceptaron los legales al unirse y no se dieron de baja): lo chequea quien llama.
+   Las direcciones salen SIEMPRE de la base (nunca de un pedido), los links los
+   arma el servidor con tokens de un solo destinatario, y cada tipo tiene su
+   espera por casilla (claimMailSlot): nadie puede usar el SMTP para bombardear.
+   Nunca lanzan: devuelven { sent }.
+   ═════════════════════════════════════════════════════════════════════════════ */
+const CLUB_TEXTS = {
+    "es-AR": {
+        coupon: {
+            subject: { welcome: (c) => `Tu regalo de bienvenida en ${c}`, birthday: (c) => `Feliz cumpleaños de parte de ${c}`, winback: (c) => `Te extrañamos en ${c}`, stamps: (c) => `Completaste tu tarjeta en ${c}` },
+            title: { welcome: "Bienvenido al club. Este regalo es tuyo.", birthday: "Feliz cumpleaños. Te invitamos nosotros.", winback: "Hace rato que no venís. Te esperamos.", stamps: "Completaste la tarjeta. Ganaste un premio." },
+            label: "Cupón", text: "Lo encontrás en tu cuenta. Mostrá tu QR del club en la mesa y el camarero lo aplica antes de cobrar.",
+            rows: { benefit: "Beneficio", min: "Consumo mínimo", until: "Válido hasta", code: "Código" }, noExpiry: "Sin vencimiento",
+            percent: (p, cap) => `${p}% de descuento${cap ? ` (hasta ${cap})` : ""}`, fixed: (a) => `${a} de descuento`, item: (n) => `${n} de regalo`,
+            note: "Un cupón por cuenta, no acumulable con otros descuentos.", button: "Ver mi cuenta",
+        },
+        foot: "Recibís este mail porque sos parte del club.", unsub: "Darme de baja",
+    },
+    "es-ES": {
+        coupon: {
+            subject: { welcome: (c) => `Tu regalo de bienvenida en ${c}`, birthday: (c) => `Feliz cumpleaños de parte de ${c}`, winback: (c) => `Te echamos de menos en ${c}`, stamps: (c) => `Has completado tu tarjeta en ${c}` },
+            title: { welcome: "Bienvenido al club. Este regalo es tuyo.", birthday: "Feliz cumpleaños. Te invitamos nosotros.", winback: "Hace tiempo que no vienes. Te esperamos.", stamps: "Has completado la tarjeta. Has ganado un premio." },
+            label: "Cupón", text: "Lo tienes en tu cuenta. Enseña tu QR del club en la mesa y el camarero lo aplica antes de cobrar.",
+            rows: { benefit: "Beneficio", min: "Consumo mínimo", until: "Válido hasta", code: "Código" }, noExpiry: "Sin caducidad",
+            percent: (p, cap) => `${p}% de descuento${cap ? ` (hasta ${cap})` : ""}`, fixed: (a) => `${a} de descuento`, item: (n) => `${n} de regalo`,
+            note: "Un cupón por cuenta, no acumulable con otros descuentos.", button: "Ver mi cuenta",
+        },
+        foot: "Recibes este email porque eres parte del club.", unsub: "Darme de baja",
+    },
+    "de-CH": {
+        coupon: {
+            subject: { welcome: (c) => `Ihr Willkommensgeschenk bei ${c}`, birthday: (c) => `Alles Gute zum Geburtstag von ${c}`, winback: (c) => `Wir vermissen Sie bei ${c}`, stamps: (c) => `Ihre Karte bei ${c} ist voll` },
+            title: { welcome: "Willkommen im Club. Dieses Geschenk ist für Sie.", birthday: "Alles Gute zum Geburtstag. Sie sind eingeladen.", winback: "Sie waren länger nicht da. Wir freuen uns auf Sie.", stamps: "Ihre Karte ist voll. Sie haben einen Preis gewonnen." },
+            label: "Gutschein", text: "Sie finden ihn in Ihrem Konto. Zeigen Sie am Tisch Ihren Club-QR-Code, die Bedienung löst ihn vor dem Bezahlen ein.",
+            rows: { benefit: "Vorteil", min: "Mindestumsatz", until: "Gültig bis", code: "Code" }, noExpiry: "Unbefristet",
+            percent: (p, cap) => `${p}% Rabatt${cap ? ` (bis ${cap})` : ""}`, fixed: (a) => `${a} Rabatt`, item: (n) => `${n} geschenkt`,
+            note: "Ein Gutschein pro Rechnung, nicht mit anderen Rabatten kombinierbar.", button: "Mein Konto",
+        },
+        foot: "Sie erhalten diese E-Mail, weil Sie Mitglied im Club sind.", unsub: "Abmelden",
+    },
+    en: {
+        coupon: {
+            subject: { welcome: (c) => `Your welcome gift at ${c}`, birthday: (c) => `Happy birthday from ${c}`, winback: (c) => `We miss you at ${c}`, stamps: (c) => `You completed your card at ${c}` },
+            title: { welcome: "Welcome to the club. This gift is yours.", birthday: "Happy birthday. It's on us.", winback: "It's been a while. We'd love to see you.", stamps: "Your card is complete. You won a reward." },
+            label: "Coupon", text: "You'll find it in your account. Show your club QR code at the table and the staff applies it before you pay.",
+            rows: { benefit: "Benefit", min: "Minimum spend", until: "Valid until", code: "Code" }, noExpiry: "No expiry",
+            percent: (p, cap) => `${p}% off${cap ? ` (up to ${cap})` : ""}`, fixed: (a) => `${a} off`, item: (n) => `Free ${n}`,
+            note: "One coupon per bill, not combinable with other discounts.", button: "My account",
+        },
+        foot: "You're receiving this email because you're a club member.", unsub: "Unsubscribe",
+    },
+}
+
+const validRecipient = (value) => {
+    const to = singleLine(asString(value) ?? "").toLowerCase()
+    return to && to.length <= LIMITS.email && EMAIL_RE.test(to) ? to : null
+}
+// Solo links https (o http en local) armados por el servidor: nada de javascript: ni hosts raros
+const safeLink = (value) => {
+    try {
+        const u = new URL(String(value))
+        if (u.protocol === "https:" || (!esProduccion && u.protocol === "http:")) return u.toString()
+    } catch { /* link inválido */ }
+    return null
+}
+const clubSender = (restaurant) => ({ name: oneLine(restaurant, 60).replace(/["<>]/g, "") || "Restaurante", address: EMAIL_FROM })
+
+/**
+ * Aviso de cupón nuevo del club. Lleva baja en un clic (List-Unsubscribe, RFC 8058).
+ * @param {{ to: string, language?: string, club: string, restaurant: string, source: "welcome"|"birthday"|"winback"|"stamps",
+ *           coupon: { type: string, percent?: number, capCents?: number|null, fixedCents?: number, itemName?: string,
+ *                     minSpendCents?: number, expiresAt?: Date|null, code: string },
+ *           currency: string, timezone?: string, unsubscribeUrl: string, accountUrl?: string }} p
+ */
+async function sendClubCoupon(p) {
+    try {
+        const to = validRecipient(p?.to)
+        const unsubscribeUrl = safeLink(p?.unsubscribeUrl)
+        const accountUrl = p?.accountUrl ? safeLink(p.accountUrl) : null
+        const source = ["welcome", "birthday", "winback", "stamps"].includes(p?.source) ? p.source : null
+        if (!to || !unsubscribeUrl || !source || !p?.coupon) return { sent: false, invalid: true }
+        if (!(await claimMailSlot(`club-${source}`, to))) return { sent: false, cooldown: true }
+        const lang = pickLanguage(p.language)
+        const t = CLUB_TEXTS[lang]
+        const tc = t.coupon
+        const club = oneLine(p.club, 80) || "Club"
+        const restaurant = oneLine(p.restaurant, 120) || club
+        const currency = ["EUR", "CHF", "ARS"].includes(p.currency) ? p.currency : "EUR"
+        const money = (c) => new Intl.NumberFormat(LOCALES[lang], { style: "currency", currency }).format(c / 100)
+        const c = p.coupon
+        const benefit = c.type === "item" ? tc.item(oneLine(c.itemName, 80) || "—")
+            : c.type === "fixed" ? tc.fixed(money(c.fixedCents || 0))
+                : tc.percent(Number(c.percent) || 0, c.capCents ? money(c.capCents) : null)
+        let until = tc.noExpiry
+        if (c.expiresAt) {
+            try { until = new Intl.DateTimeFormat(LOCALES[lang], { dateStyle: "long", timeZone: p.timezone || "UTC" }).format(new Date(c.expiresAt)) }
+            catch { until = new Intl.DateTimeFormat(LOCALES[lang], { dateStyle: "long" }).format(new Date(c.expiresAt)) }
+        }
+        const rows = [
+            [tc.rows.benefit, benefit],
+            ...(c.minSpendCents ? [[tc.rows.min, money(c.minSpendCents)]] : []),
+            [tc.rows.until, until],
+            [tc.rows.code, oneLine(c.code, 12)],
+        ]
+        const row = (num, key, value, accent) => `
+      <tr><td style="padding:14px 0;border-top:1px solid ${C.line};">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+          <td width="150" valign="top" style="font-family:${SANS};font-size:13px;line-height:1.5;font-weight:500;color:${C.muted};">
+            <span style="color:${C.blue};">${num}</span>&nbsp;&nbsp;${escapeHtml(key)}
+          </td>
+          <td valign="top" style="font-family:${DISPLAY};font-size:17px;line-height:1.4;font-weight:500;letter-spacing:-0.2px;color:${accent ? C.blue : C.white};">${escapeHtml(value)}</td>
+        </tr></table>
+      </td></tr>`
+        const body = `
+    <tr><td class="dd-pad dd-h1" style="padding:40px 44px 8px;">
+      ${label("01", tc.label)}
+      ${title(tc.title[source])}
+    </td></tr>
+    <tr><td class="dd-pad" style="padding:24px 44px 8px;">${paragraph(escapeHtml(tc.text))}</td></tr>
+    <tr><td class="dd-pad" style="padding:12px 44px 8px;">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+        ${rows.map(([k, v], i) => row(String(i + 1).padStart(2, "0"), k, v, i === 0)).join("")}
+      </table>
+    </td></tr>
+    ${accountUrl ? `<tr><td class="dd-pad" style="padding:20px 44px 8px;">${lineButton(accountUrl, tc.button)}</td></tr>` : ""}
+    <tr><td class="dd-pad" style="padding:20px 44px 32px;">${paragraph(escapeHtml(tc.note), C.faint)}</td></tr>`
+        const subject = singleLine(tc.subject[source](club))
+        const unsubLink = `<a href="${escapeHtml(unsubscribeUrl)}" style="color:${C.muted};">${escapeHtml(t.unsub)}</a>`
+        await transporter.sendMail({
+            from: clubSender(restaurant), to, subject,
+            // Baja en un clic desde el propio cliente de correo (Gmail / Apple Mail la muestran arriba)
+            headers: { "List-Unsubscribe": `<${unsubscribeUrl}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" },
+            html: layout({ lang, docTitle: subject, preheader: benefit, body, footNote: `${escapeHtml(t.foot)} ${unsubLink}`, brand: escapeHtml(restaurant), footLine: escapeHtml(club) }),
+            text: [tc.title[source], "", tc.text, "", ...rows.map(([k, v]) => `${k}: ${v}`), "", tc.note, "", `${t.unsub}: ${unsubscribeUrl}`].join("\n"),
+        })
+        return { sent: true }
+    } catch (error) {
+        console.error("❌ [mail] Error enviando cupón del club:", error?.code, error?.responseCode)
+        return { sent: false }
+    }
+}
+
+/* ═════════════════════════════════════════════════════════════════════════════
    POST /contact — brief del formulario
    ═════════════════════════════════════════════════════════════════════════════ */
 
@@ -722,6 +996,8 @@ module.exports = contactRouter
 module.exports.sendVerificationEmail = sendVerificationEmail
 module.exports.sendPasswordResetEmail = sendPasswordResetEmail
 module.exports.sendSuperadminLoginAlert = sendSuperadminLoginAlert
+module.exports.sendPaymentReceipt = sendPaymentReceipt
+module.exports.sendClubCoupon = sendClubCoupon
 module.exports.checkMail = checkMail
 module.exports.isFirebaseLimit = isFirebaseLimit
 module.exports.pickLanguage = pickLanguage

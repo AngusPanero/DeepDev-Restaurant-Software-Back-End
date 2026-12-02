@@ -3,17 +3,19 @@ const mongoose = require("mongoose");
 // ═══════════════════════════════════════════════════════════════════════════════
 //  VERSIONES DE LOS DOCUMENTOS LEGALES
 //  Tienen que coincidir con las del front:
-//    terms   → TERMS_VERSION   (legal/TerminosCondiciones.tsx)
+//    terms   → TERMS_VERSION   (legal/TerminosCondiciones.tsx)   · 3.0 = web del restaurante (club, reservas, pagos)
 //    privacy → PRIVACY_VERSION (legal/PoliticaPrivacidad.tsx)
 //    cookies → COOKIES_VERSION (legal/PoliticaCookies.tsx)
 //  Si cambiás un texto: subí la versión en el .tsx Y acá. Desde ese momento el
 //  registro, el contacto y el envío de documentación exigen la versión nueva, y
 //  a los usuarios logueados se les pide aceptarla otra vez (/legal/status).
 // ═══════════════════════════════════════════════════════════════════════════════
+// Las URLs salen del dominio del restaurante (FRONT_END): cada instalación tiene el suyo
+const FRONT = String(process.env.FRONT_END || "").trim().replace(/^(["'])(.*)\1$/, "$2").replace(/\/+$/, "");
 const LEGAL_DOCUMENTS = {
-    cookies: { version: "2.0", url: "https://www.deepdev.com.ar/policy-cookies" },
-    privacy: { version: "2.0", url: "https://www.deepdev.com.ar/policy-privacy" },
-    terms:   { version: "2.0", url: "https://www.deepdev.com.ar/policy-terms" },
+    cookies: { version: "3.0", url: `${FRONT}/policy-cookies` },
+    privacy: { version: "3.1", url: `${FRONT}/policy-privacy` },
+    terms:   { version: "3.1", url: `${FRONT}/policy-terms` },
 };
 const LEGAL_TYPES = Object.keys(LEGAL_DOCUMENTS);
 
@@ -60,12 +62,16 @@ const legalConsentSchema = new mongoose.Schema(
             immutable: true,
         },
         // Dónde se dio el consentimiento
+        //   club      = se unió al club (aceptó cookies, privacidad y términos: con eso recibe los mails del club)
+        //   marketing = cambió los mails del club desde su cuenta o con el link de baja del mail
         source: {
             type: String,
-            enum: ["register", "reaccept", "onboarding"],
+            enum: ["register", "reaccept", "onboarding", "club", "marketing"],
             default: "register",
             immutable: true,
         },
+        // Mails del club: true = los acepta, false = se dio de baja, null = no aplica (registro, etc.)
+        marketing: { type: Boolean, default: null, immutable: true },
         ip: { type: String, default: null, immutable: true },
         userAgent: { type: String, default: null, immutable: true },
         acceptedAt: {
@@ -105,14 +111,15 @@ function outdatedLegal(sent) {
     return LEGAL_TYPES.filter((t) => typeof src[t] !== "string" || src[t] !== LEGAL_DOCUMENTS[t].version);
 }
 
-/** Guarda una aceptación con las versiones vigentes. */
-function recordConsent({ uid, email, source, ip = null, userAgent = null }) {
+/** Guarda una aceptación con las versiones vigentes (marketing: solo para club / marketing). */
+function recordConsent({ uid, email, source, ip = null, userAgent = null, marketing = null }) {
     return LegalConsent.create({
         uid,
         email,
         documents: currentLegalDocuments(),
         accepted: true,
         source,
+        marketing: typeof marketing === "boolean" ? marketing : null,
         ip: ip ? String(ip).slice(0, 100) : null,
         userAgent: userAgent ? String(userAgent).slice(0, 300) : null,
     });
