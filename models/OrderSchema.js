@@ -9,7 +9,7 @@ const mongoose = require("mongoose");
 // Mientras la mesa está abierta no vence; al cerrarla se le pone expireAt
 // (30 días) y Mongo la borra sola (TTL).
 // ─────────────────────────────────────────────────────────────────────────────
-const LIMITS = { lines: 150, qty: 50, note: 200, options: 30, setsPerOrder: 20 };
+const LIMITS = { lines: 150, qty: 50, note: 200, options: 30, setsPerOrder: 20, reprints: 20 };
 
 const OptionSnapSchema = new mongoose.Schema(
     {
@@ -151,6 +151,19 @@ const OrderSchema = new mongoose.Schema(
         // Comanda creada al mover líneas desde otra mesa
         movedFrom:  { type: new mongoose.Schema({ tableKey: String, tableLabel: String, orderId: mongoose.Schema.Types.ObjectId }, { _id: false }), default: null },
         expireAt:   { type: Date, default: null },
+        // Reimpresiones (se perdió el papel de la comanda): quién, cuándo y de qué estación.
+        // Append-only y con tope: sirven de registro y evitan llenar la cocina de papel.
+        reprints: {
+            type: [new mongoose.Schema({
+                stations:   { type: [{ type: String, enum: ["cocina", "barra"] }], required: true },
+                at:         { type: Date, required: true },
+                by:         WhoSnap,
+                deviceId:   { type: mongoose.Schema.Types.ObjectId, ref: "Device" },
+                clientOpId: { type: String, required: true, maxlength: 64 },
+            }, { _id: false })],
+            default: [],
+        },
+        lastReprintAt: { type: Date, default: null },
     },
     { timestamps: true, versionKey: false }
 );

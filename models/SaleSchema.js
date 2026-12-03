@@ -6,6 +6,12 @@ const mongoose = require("mongoose");
 // por plato. Sin TTL: las comandas se borran al mes, esto queda.
 // Es chico a propósito (un documento por mesa cerrada).
 // ─────────────────────────────────────────────────────────────────────────────
+const WhoSchema = new mongoose.Schema(
+    { id: { type: mongoose.Schema.Types.ObjectId, ref: "Employee", default: null }, name: { type: String, maxlength: 80 } },
+    { _id: false }
+);
+const MAX_TABLE_TIPS = 10;
+
 const SaleSchema = new mongoose.Schema(
     {
         tenantId:   { type: mongoose.Schema.Types.ObjectId, ref: "Tenant", required: true, immutable: true },
@@ -75,6 +81,23 @@ const SaleSchema = new mongoose.Schema(
             }, { _id: false }),
             default: null,
         },
+        // Propina que el cliente dejó en la mesa y caja cargó DESPUÉS de cerrar (hasta 24 h).
+        // Ya está sumada en tipCents. Append-only: una corrección marca voidedAt y resta,
+        // nunca se borra el renglón (queda quién la cargó y quién la anuló).
+        tableTips: {
+            type: [new mongoose.Schema({
+                amountCents: { type: Number, required: true, min: 1, validate: Number.isInteger },
+                method:      { type: String, enum: ["cash", "card"], required: true },
+                at:          { type: Date, required: true },
+                by:          { type: WhoSchema, required: true },
+                clientOpId:  { type: String, required: true, maxlength: 64 },
+                voidedAt:    { type: Date, default: null },
+                voidedBy:    { type: WhoSchema, default: null },
+            }, { _id: true })],
+            default: [],
+        },
+        // Quién abrió la mesa (para las propinas y ventas por camarero en las métricas)
+        openedBy: { type: WhoSchema, default: null },
         staffIds: [{ type: mongoose.Schema.Types.ObjectId, ref: "Employee" }],
         closedBy: { type: mongoose.Schema.Types.ObjectId, ref: "Employee" },
     },
@@ -82,5 +105,7 @@ const SaleSchema = new mongoose.Schema(
 );
 SaleSchema.index({ tenantId: 1, branchId: 1, closedAt: -1 });
 SaleSchema.index({ sessionId: 1 }, { unique: true, name: "una_venta_por_cuenta" });
+SaleSchema.index({ tenantId: 1, closedAt: -1 }); // métricas de todos los locales
 
 module.exports = mongoose.model("Sale", SaleSchema);
+module.exports.MAX_TABLE_TIPS = MAX_TABLE_TIPS;

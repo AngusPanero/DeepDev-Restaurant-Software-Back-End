@@ -146,8 +146,10 @@ const orderOut = (o) => ({
         kitchen: l.kitchen ? { status: l.kitchen.status, at: l.kitchen.at } : null,
         // Menú especial de una reserva: solo Caja o el dueño lo quitan
         special: l.resRef ? (l.resRef.extra ? "extra" : "menu") : null,
+        station: l.kind === "set" ? null : l.station === "barra" ? "barra" : "cocina",
     })),
     movedFrom: o.movedFrom ? { tableLabel: o.movedFrom.tableLabel } : null,
+    reprints: (o.reprints || []).map((r) => ({ stations: r.stations, at: r.at, by: r.by?.name ?? "" })),
 })
 
 // Platos agotados en este local (ids): los equipos los actualizan sin recargar la carta
@@ -744,6 +746,7 @@ async function finalizeSession(req, session) {
             discount: session.discount ? { kind: session.discount.kind, couponId: session.discount.couponId || undefined, points: session.discount.points || 0, label: session.discount.label } : null,
             payments: (session.payments || []).map((p) => ({ method: p.method, amountCents: p.amountCents, tipCents: p.tipCents, at: p.at, byId: p.by.id, paymentId: p.paymentId || undefined })),
             items: [...byItem.values()], staffIds: [...staff], closedBy: req.staff.id,
+            openedBy: session.openedBy?.id ? { id: session.openedBy.id, name: session.openedBy.name } : null,
         })
     } catch (error) {
         if (error?.code === 11000) return { status: 409, body: { code: "TABLE_CHANGED" } }
@@ -853,6 +856,83 @@ tableRouter.post("/device/tables/:tableKey/lines/served", ...guards, validTable,
         return res.status(200).json({ ok: true })
     } catch (error) {
         return fail(res, "Device served lines", error)
+    }
+})
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  Reimprimir una comanda ya enviada (se perdió o se manchó el papel)
+// ═════════════════════════════════════════════════════════════════════════════
+// El camarero o la caja eligen qué reimprimir: lo de cocina, lo de barra/salón
+// (bebidas) o las dos. El ticket lo arma el SERVIDOR desde la comanda guardada:
+// solo lo que sigue vigente (sin lo anulado ni lo movido), marcado como
+// REIMPRESIÓN para que cocina no lo prepare dos veces. Queda registrado quién
+// lo pidió. Sin clave: no mueve plata. Tope de 20 por comanda y una cada 5 s.
+// TODO (tanda 2): crear el trabajo de impresión para la comandera de cada
+// estación (o la "general" si el local tiene una sola). Hoy solo se registra.
+const REPRINT_TARGETS = { cocina: ["cocina"], barra: ["barra"], ambas: ["cocina", "barra"] }
+const REPRINT_COOLDOWN_MS = 5_000
+const reprintSchema = z.strictObject({ target: z.enum(Object.keys(REPRINT_TARGETS)), clientOpId: z.string().regex(UUID) })
+const stationOf = (l) => (l.station === "barra" ? "barra" : "cocina")
+function reprintTickets(order, stations) {
+    const out = []
+    for (const station of stations) {
+        const lines = order.lines
+            .filter((l) => l.kind !== "set" && stationOf(l) === station && activeQty(l) > 0)
+            .map((l) => ({
+                name: l.name, qty: activeQty(l), note: l.note || "", course: l.course || "",
+                options: (l.options || []).map((op) => op.name).filter(Boolean),
+                setStep: l.setRef?.stepName ?? null, held: !!l.held,
+            }))
+        if (lines.length) out.push({ station, lines })
+    }
+    return out
+}
+
+tableRouter.post("/device/tables/:tableKey/orders/:orderId/reprint", ...guards, validTable, validIds("orderId"), async (req, res) => {
+    const parsed = reprintSchema.safeParse(req.body)
+    if (!parsed.success) return bad(res)
+    const { target, clientOpId } = parsed.data
+    try {
+        const session = await openSession(req).select("_id tableLabel").lean()
+        if (!session) return res.status(409).json({ code: "TABLE_NOT_OPEN" })
+        // La comanda tiene que ser de la cuenta abierta de ESTA mesa y de este local
+        const order = await Order.findOne({ _id: req.params.orderId, ...scope(req), sessionId: session._id }).lean()
+        if (!order) return res.status(404).json({ code: "NOT_FOUND" })
+        if ((order.reprints || []).some((r) => r.clientOpId === clientOpId)) return res.status(200).json({ duplicate: true, printer: { ready: false } })
+
+        const tickets = reprintTickets(order, REPRINT_TARGETS[target])
+        if (!tickets.length) return res.status(409).json({ code: "NOTHING_TO_PRINT" })
+
+        // Atómico: sin repetir la operación, con tope por comanda y una cada 5 s
+        const now = new Date()
+        const updated = await Order.findOneAndUpdate(
+            {
+                _id: order._id, ...scope(req), sessionId: session._id,
+                "reprints.clientOpId": { $ne: clientOpId },
+                [`reprints.${ORDER_LIMITS.reprints - 1}`]: { $exists: false },
+                $or: [{ lastReprintAt: null }, { lastReprintAt: { $lt: new Date(now.getTime() - REPRINT_COOLDOWN_MS) } }],
+            },
+            {
+                $push: { reprints: { stations: tickets.map((t) => t.station), at: now, by: who(req), deviceId: req.device._id, clientOpId } },
+                $set: { lastReprintAt: now },
+            },
+            { returnDocument: "after" }
+        ).select("reprints").lean()
+        if (!updated) {
+            const cur = await Order.findById(order._id).select("reprints lastReprintAt").lean()
+            if ((cur?.reprints || []).some((r) => r.clientOpId === clientOpId)) return res.status(200).json({ duplicate: true, printer: { ready: false } })
+            if ((cur?.reprints || []).length >= ORDER_LIMITS.reprints) return res.status(409).json({ code: "REPRINT_LIMIT" })
+            return res.status(429).json({ code: "REPRINT_TOO_SOON" })
+        }
+        console.info(`Reimpresión · mesa ${session.tableLabel} · comanda ${order._id} · ${tickets.map((t) => t.station).join("+")} · por ${req.staff.name}`)
+        return res.status(201).json({
+            reprint: { stations: tickets.map((t) => t.station), at: now, by: req.staff.name, count: updated.reprints.length },
+            ticket: { tableLabel: session.tableLabel, sentAt: order.createdAt, sentBy: order.sentBy?.name ?? "", tickets },
+            // Todavía no hay comandera activa: el equipo avisa que quedó registrada
+            printer: { ready: false },
+        })
+    } catch (error) {
+        return fail(res, "Device reprint order", error)
     }
 })
 

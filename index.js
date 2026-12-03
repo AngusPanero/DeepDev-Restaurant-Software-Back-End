@@ -50,6 +50,7 @@ const kitchenRouter = require("./routes/kitchenRouter")
 const reservationRouter = require("./routes/reservationRouter")
 const stripeRouter = require("./routes/stripeRouter")
 const loyaltyRouter = require("./routes/loyaltyRouter")
+const metricsRouter = require("./routes/metricsRouter")
 const loyaltyJobs = require("./jobs/loyaltyJobs")
 const { statusRoute, maintenanceGuard } = require("./middleware/maintenance")
 
@@ -129,6 +130,7 @@ app.use(kitchenRouter)
 app.use(reservationRouter)
 app.use(stripeRouter)
 app.use(loyaltyRouter)
+app.use(metricsRouter)
 
 app.use((req, res) => {
     res.status(404).json({ code: "NOT_FOUND" })

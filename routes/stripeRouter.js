@@ -22,6 +22,11 @@
 //   API y las confirma el webhook; las de efectivo y datáfono se registran.
 //   Nunca se devuelve más que importe + propina (reserva atómica).
 //
+//   Propina que quedó en la mesa (efectivo, o tarjeta cobrada aparte en el
+//   datáfono): Caja o el dueño la cargan en la venta YA CERRADA, con SU clave,
+//   hasta 24 h después del cierre. Se suma a la propina de la venta; una carga
+//   equivocada se anula (queda registrada, no se borra).
+//
 //   Seguridad: firma del equipo + empleado en cada ruta, local y restaurante
 //   SIEMPRE del equipo, zod estricto, claves de idempotencia en cada llamada a
 //   Stripe, eventos de Stripe procesados una sola vez, errores genéricos.
@@ -56,6 +61,8 @@ const YMD = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/
 const MAX_CENTS = 99_999_999
 const MAX_TIP_CENTS = 50_000
 const MAX_REFUNDS = 20
+const TABLE_TIP_WINDOW_MS = 24 * 60 * 60 * 1000 // propina en mesa: hasta 24 h después de cerrar
+const { MAX_TABLE_TIPS } = Sale
 const QR_MINUTES = 31        // Stripe exige al menos 30 min de vida para una sesión de Checkout
 const SYNC_EVERY_MS = 4000   // preguntarle a Stripe por un QR como mucho cada 4 s
 const MIN_CHARGE = { EUR: 50, CHF: 50 } // mínimos de Stripe (ARS lo valida Stripe)
@@ -714,16 +721,10 @@ stripeRouter.post("/device/payments/:paymentId/refund", ...guards, deskOnly, val
 
 // ── Cobros del día (caja): forma de pago, estado, devoluciones y totales ─────
 stripeRouter.get("/device/payments", ...guards, deskOnly, async (req, res) => {
-    const ymd = typeof req.query.date === "string" && YMD.test(req.query.date) ? req.query.date : null
-    if (!ymd) return bad(res)
     try {
-        const branch = await Branch.findOne({ _id: req.device.branchId, tenantId: req.device.tenantId }).select("timezone").lean()
-        const tz = branch?.timezone || "UTC"
-        const [y, m, d] = ymd.split("-").map(Number)
-        const next = new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10)
-        const from = localToUtc(ymd, "00:00", tz)
-        const to = localToUtc(next, "00:00", tz)
-        if (!from || !to) return bad(res)
+        const day = await dayRange(req)
+        if (!day) return bad(res)
+        const { ymd, tz, from, to } = day
         const list = await Payment.find({ ...scope(req), createdAt: { $gte: from, $lt: to } }).sort({ createdAt: -1 }).limit(500).lean()
         const totals = {}
         for (const p of list) {
@@ -734,10 +735,158 @@ stripeRouter.get("/device/payments", ...guards, deskOnly, async (req, res) => {
             t.tipCents += p.tipCents || 0
             t.refundedCents += (p.refunds || []).filter((r) => r.status === "succeeded").reduce((n, r) => n + r.amountCents, 0)
         }
+        // Propinas que quedaron en la mesa y se cargaron ese día (por forma de pago)
+        // Una propina en mesa se carga hasta 24 h después del cierre: solo se miran las ventas
+        // cerradas desde 24 h antes del día (usa el índice tenantId+branchId+closedAt; sin esto
+        // recorría todo el historial del local en cada actualización de la caja)
+        const tipped = await Sale.find({
+            ...scope(req), closedAt: { $gte: new Date(from.getTime() - TABLE_TIP_WINDOW_MS), $lt: to },
+            tableTips: { $elemMatch: { at: { $gte: from, $lt: to }, voidedAt: null } },
+        }).select("tableTips").limit(1000).lean()
+        const tableTips = {}
+        for (const sale of tipped) {
+            for (const t of sale.tableTips) {
+                if (t.voidedAt || t.at < from || t.at >= to) continue
+                const x = tableTips[t.method] || (tableTips[t.method] = { count: 0, amountCents: 0 })
+                x.count++
+                x.amountCents += t.amountCents
+            }
+        }
         res.set("Cache-Control", "no-store")
-        return res.status(200).json({ date: ymd, timezone: tz, currency: serverCurrency(), stripe: stripeEnabled(), totals, payments: list.map(paymentOut) })
+        return res.status(200).json({ date: ymd, timezone: tz, currency: serverCurrency(), stripe: stripeEnabled(), totals, tableTips, payments: list.map(paymentOut) })
     } catch (error) {
         return fail(res, "Device payments list", error)
+    }
+})
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  Ventas del día y propina que quedó en la mesa (caja)
+// ═════════════════════════════════════════════════════════════════════════════
+const validSale = (req, res, next) => (OBJECT_ID.test(req.params.saleId) ? next() : res.status(404).json({ code: "NOT_FOUND" }))
+const tipOpen = (sale, now = Date.now()) => now - new Date(sale.closedAt).getTime() < TABLE_TIP_WINDOW_MS
+function saleOut(s) {
+    const table = (s.tableTips || []).filter((t) => !t.voidedAt).reduce((n, t) => n + t.amountCents, 0)
+    return {
+        id: String(s._id), tableLabel: s.tableLabel, guests: s.guests ?? null, openedAt: s.openedAt, closedAt: s.closedAt,
+        paidCents: s.paidCents, refundedCents: s.refundedCents || 0, discountCents: s.discountCents || 0,
+        tipCents: Math.max(0, (s.tipCents || 0) - (s.refundedTipCents || 0)),
+        chargeTipCents: Math.max(0, (s.tipCents || 0) - table),  // la que se cargó al cobrar
+        tableTipCents: table,                                   // la que quedó en la mesa
+        openedBy: s.openedBy?.name ?? "",
+        tableTips: (s.tableTips || []).map((t) => ({
+            id: String(t._id), amountCents: t.amountCents, method: t.method, at: t.at, by: t.by?.name ?? "",
+            voided: !!t.voidedAt, voidedAt: t.voidedAt ?? null, voidedBy: t.voidedBy?.name ?? "",
+        })),
+        canTip: tipOpen(s), tipUntil: new Date(new Date(s.closedAt).getTime() + TABLE_TIP_WINDOW_MS),
+    }
+}
+
+// Día del local → rango UTC (el día lo elige la caja; el local y la zona horaria son los del equipo)
+async function dayRange(req) {
+    const ymd = typeof req.query.date === "string" && YMD.test(req.query.date) ? req.query.date : null
+    if (!ymd) return null
+    const branch = await Branch.findOne({ _id: req.device.branchId, tenantId: req.device.tenantId }).select("timezone").lean()
+    const tz = branch?.timezone || "UTC"
+    const [y, m, d] = ymd.split("-").map(Number)
+    const next = new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10)
+    const from = localToUtc(ymd, "00:00", tz)
+    const to = localToUtc(next, "00:00", tz)
+    return from && to ? { ymd, tz, from, to } : null
+}
+
+// ── Mesas cerradas del día (para cargar la propina que quedó en la mesa) ─────
+stripeRouter.get("/device/sales", ...guards, deskOnly, async (req, res) => {
+    try {
+        const day = await dayRange(req)
+        if (!day) return bad(res)
+        const list = await Sale.find({ ...scope(req), closedAt: { $gte: day.from, $lt: day.to } })
+            .select("tableLabel guests openedAt closedAt paidCents refundedCents discountCents tipCents refundedTipCents tableTips openedBy")
+            .sort({ closedAt: -1 }).limit(500).lean()
+        res.set("Cache-Control", "no-store")
+        return res.status(200).json({ date: day.ymd, currency: serverCurrency(), sales: list.map(saleOut) })
+    } catch (error) {
+        return fail(res, "Device sales list", error)
+    }
+})
+
+// ── Cargar la propina que quedó en la mesa — Caja o dueño, con su clave ──────
+const tableTipSchema = z.strictObject({
+    clientOpId: z.string().regex(UUID),
+    amountCents: z.number().int().min(1).max(MAX_TIP_CENTS),
+    method: z.enum(["cash", "card"]),
+    pin: pinSchema,
+})
+stripeRouter.post("/device/sales/:saleId/tips", ...guards, deskOnly, validSale, async (req, res) => {
+    const parsed = tableTipSchema.safeParse(req.body)
+    if (!parsed.success) return bad(res)
+    const { clientOpId, amountCents, method, pin } = parsed.data
+    try {
+        // La venta se busca SIEMPRE con el local del equipo: la de otro local da 404
+        const sale = await Sale.findOne({ _id: req.params.saleId, ...scope(req) }).select("closedAt tableTips tableLabel").lean()
+        if (!sale) return res.status(404).json({ code: "NOT_FOUND" })
+        // Reintento de la misma carga (se cortó la wifi): no suma dos veces
+        if ((sale.tableTips || []).some((t) => t.clientOpId === clientOpId)) {
+            return res.status(200).json({ sale: saleOut(await Sale.findById(sale._id).lean()), duplicate: true })
+        }
+        if (!tipOpen(sale)) return res.status(409).json({ code: "TIP_WINDOW_CLOSED" })
+        if ((sale.tableTips || []).length >= MAX_TABLE_TIPS) return res.status(409).json({ code: "TIP_LIMIT" })
+        if (!(await staffPin(req, res, pin))) return
+
+        // Atómico: dentro de las 24 h, sin repetir la operación y sin pasar el límite de renglones
+        const now = new Date()
+        const updated = await Sale.findOneAndUpdate(
+            {
+                _id: sale._id, ...scope(req), closedAt: { $gt: new Date(now.getTime() - TABLE_TIP_WINDOW_MS) },
+                "tableTips.clientOpId": { $ne: clientOpId }, [`tableTips.${MAX_TABLE_TIPS - 1}`]: { $exists: false },
+            },
+            { $push: { tableTips: { amountCents, method, at: now, by: who(req), clientOpId } }, $inc: { tipCents: amountCents } },
+            { returnDocument: "after" }
+        ).lean()
+        if (!updated) {
+            const cur = await Sale.findById(sale._id).lean()
+            if ((cur?.tableTips || []).some((t) => t.clientOpId === clientOpId)) return res.status(200).json({ sale: saleOut(cur), duplicate: true })
+            return res.status(409).json({ code: cur && !tipOpen(cur) ? "TIP_WINDOW_CLOSED" : "TIP_LIMIT" })
+        }
+        console.info(`Propina en mesa · venta ${sale._id} · mesa ${sale.tableLabel} · ${amountCents} ${method} · por ${req.staff.name}`)
+        return res.status(201).json({ sale: saleOut(updated) })
+    } catch (error) {
+        return fail(res, "Device table tip", error)
+    }
+})
+
+// ── Anular una propina cargada por error (dentro de las 24 h) ────────────────
+stripeRouter.post("/device/sales/:saleId/tips/:tipId/void", ...guards, deskOnly, validSale, async (req, res) => {
+    if (!OBJECT_ID.test(req.params.tipId)) return res.status(404).json({ code: "NOT_FOUND" })
+    const parsed = z.strictObject({ pin: pinSchema }).safeParse(req.body)
+    if (!parsed.success) return bad(res)
+    try {
+        const sale = await Sale.findOne({ _id: req.params.saleId, ...scope(req) }).select("closedAt tableTips tableLabel").lean()
+        const tip = sale?.tableTips?.find((t) => String(t._id) === req.params.tipId)
+        if (!tip) return res.status(404).json({ code: "NOT_FOUND" })
+        if (tip.voidedAt) return res.status(200).json({ sale: saleOut(await Sale.findById(sale._id).lean()), duplicate: true })
+        if (!tipOpen(sale)) return res.status(409).json({ code: "TIP_WINDOW_CLOSED" })
+        if (!(await staffPin(req, res, parsed.data.pin))) return
+
+        const now = new Date()
+        // Una sola vez: el renglón tiene que seguir sin anular y con el mismo importe
+        const updated = await Sale.findOneAndUpdate(
+            {
+                _id: sale._id, ...scope(req), closedAt: { $gt: new Date(now.getTime() - TABLE_TIP_WINDOW_MS) },
+                tipCents: { $gte: tip.amountCents },
+                tableTips: { $elemMatch: { _id: tip._id, voidedAt: null, amountCents: tip.amountCents } },
+            },
+            { $set: { "tableTips.$.voidedAt": now, "tableTips.$.voidedBy": who(req) }, $inc: { tipCents: -tip.amountCents } },
+            { returnDocument: "after" }
+        ).lean()
+        if (!updated) {
+            const cur = await Sale.findById(sale._id).lean()
+            if (cur?.tableTips?.find((t) => String(t._id) === req.params.tipId)?.voidedAt) return res.status(200).json({ sale: saleOut(cur), duplicate: true })
+            return res.status(409).json({ code: "TIP_WINDOW_CLOSED" })
+        }
+        console.info(`Propina en mesa · anulada · venta ${sale._id} · mesa ${sale.tableLabel} · ${tip.amountCents} · por ${req.staff.name}`)
+        return res.status(200).json({ sale: saleOut(updated) })
+    } catch (error) {
+        return fail(res, "Device void table tip", error)
     }
 })
 
