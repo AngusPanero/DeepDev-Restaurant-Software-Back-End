@@ -96,8 +96,8 @@ app.use(cors({
     origin: ALLOWED_ORIGINS,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
     credentials: true,
-    // X-Device-*: firma de los equipos del local (deviceRouter)
-    allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "X-Device-Ts", "X-Device-Nonce", "X-Device-Sig"]
+    // X-Device-*: firma de los equipos del local (deviceRouter) · X-App-Build: versión de la app instalada
+    allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "X-Device-Ts", "X-Device-Nonce", "X-Device-Sig", "X-App-Build"]
 }))
 
 // ─── Webhook de Stripe ────────────────────────────────────────────────────────

@@ -127,8 +127,23 @@ const deny = (res, status, code) => res.status(status).json({ code })
 // ═════════════════════════════════════════════════════════════════════════════
 //  Middleware: equipo emparejado + pedido firmado
 // ═════════════════════════════════════════════════════════════════════════════
+// Versión mínima de la app del local (app web instalada en cada equipo).
+// Cada build manda su número en X-App-Build (AAAAMMDDHHmm). Si un cambio del back
+// no funciona con versiones viejas, se carga MIN_APP_BUILD en Render y los equipos
+// con una versión anterior reciben 426: la app muestra "Tenés que actualizar".
+// Sin MIN_APP_BUILD no se exige nada (así un deploy del back no bloquea a nadie).
+const APP_BUILD_RE = /^\d{12}$/
+const minAppBuild = () => (APP_BUILD_RE.test(process.env.MIN_APP_BUILD || "") ? process.env.MIN_APP_BUILD : null)
+function appOutdated(req) {
+    const min = minAppBuild()
+    if (!min) return false
+    const build = String(req.get("x-app-build") || "")
+    return !APP_BUILD_RE.test(build) || build < min // mismo largo: comparar como texto = comparar números
+}
+
 async function deviceAuth(req, res, next) {
     res.set("Cache-Control", "no-store")
+    if (appOutdated(req)) return res.status(426).json({ code: "APP_OUTDATED" })
     const cred = req.cookies?.[DEVICE_COOKIE]
     if (typeof cred !== "string" || cred.length !== 43 || !B64URL.test(cred)) {
         // Diagnóstico sin secretos: el navegador no mandó la cookie del equipo

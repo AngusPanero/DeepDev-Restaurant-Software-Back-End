@@ -33,6 +33,7 @@ const MenuSet = require("../models/MenuSetSchema")
 const TableSession = require("../models/TableSessionSchema")
 const Order = require("../models/OrderSchema")
 const Sale = require("../models/SaleSchema")
+const Employee = require("../models/EmployeeSchema")
 const { serverCurrency } = require("../models/TenantSchema")
 const cloudinary = require("../utils/cloudinary")
 const { deviceAuth, requireStaff, deviceLimiter, checkEmployeePin, checkSigner } = require("./deviceRouter")
@@ -203,8 +204,11 @@ tableRouter.get("/device/tables", ...guards, async (req, res) => {
     }
 })
 
-// Lo que cocina / barra marcó como listo y todavía no se sirvió, de las mesas de
-// este empleado (las que abrió o las comandas que mandó): el aviso del camarero.
+// Lo que cocina / barra marcó como listo y todavía no se sirvió: el aviso del camarero.
+// Le llega a quien abrió la mesa o mandó la comanda. Si NINGUNO de los dos es
+// camarero (la abrió y la mandó el encargado, la caja o el dueño), el aviso es
+// "para cualquiera": les llega a todos los camareros conectados, y en cuanto uno
+// lo marca como servido desaparece para todos (el estado está en la comanda).
 const READY_WINDOW_MS = 45 * 60 * 1000
 tableRouter.get("/device/ready", ...guards, async (req, res) => {
     try {
@@ -216,14 +220,36 @@ tableRouter.get("/device/ready", ...guards, async (req, res) => {
         const since = Date.now() - READY_WINDOW_MS
         const orders = await Order.find({ ...scope(req), sessionId: { $in: sessions.map((x) => x._id) }, "lines.kitchen.status": { $in: ["listo", "sin_stock"] } })
             .select("_id sessionId sentBy lines").limit(300).lean()
+
+        // Quiénes son camareros (entre los que abrieron mesas o mandaron estas comandas). Solo
+        // hace falta si el que pregunta es camarero: los avisos "para cualquiera" son para ellos.
+        let waiters = null
+        if (req.staff.role === "camarero" && orders.length) {
+            const ids = new Set()
+            for (const o of orders) {
+                if (o.sentBy?.id) ids.add(String(o.sentBy.id))
+                const opener = label.get(String(o.sessionId))?.openedBy?.id
+                if (opener) ids.add(String(opener))
+            }
+            const list = await Employee.find({ _id: { $in: [...ids] }, tenantId: req.device.tenantId, role: "camarero" }).select("_id").lean()
+            waiters = new Set(list.map((e) => String(e._id)))
+        }
+        const isWaiter = (id) => !!id && !!waiters?.has(String(id))
+
         const ready = []
         const out = [] // "No hay": cocina avisa que un plato pedido no se puede hacer (hasta que se anule)
         for (const o of orders) {
-            if (!mine.has(String(o.sessionId)) && String(o.sentBy?.id) !== String(me)) continue
             const t = label.get(String(o.sessionId))
+            const own = mine.has(String(o.sessionId)) || String(o.sentBy?.id) === String(me)
+            // Para cualquiera: ni quien abrió la mesa ni quien mandó la comanda es camarero
+            const shared = !own && waiters !== null && !isWaiter(t?.openedBy?.id) && !isWaiter(o.sentBy?.id)
+            if (!own && !shared) continue
             for (const l of o.lines) {
                 if (l.voided || activeQty(l) <= 0 || l.kind === "set") continue
-                const item = { id: String(l._id), orderId: String(o._id), tableKey: t.tableKey, tableLabel: t.tableLabel, name: l.name, qty: activeQty(l), at: l.kitchen?.at }
+                const item = {
+                    id: String(l._id), orderId: String(o._id), tableKey: t.tableKey, tableLabel: t.tableLabel, name: l.name, qty: activeQty(l), at: l.kitchen?.at,
+                    ...(shared ? { shared: true, sentBy: o.sentBy?.name ?? "" } : {}),
+                }
                 if (l.kitchen?.status === "sin_stock") { out.push({ ...item, by: l.kitchen.by?.name ?? "" }); continue }
                 if (l.kitchen?.status !== "listo" || l.served) continue
                 if (new Date(l.kitchen.at).getTime() < since) continue
