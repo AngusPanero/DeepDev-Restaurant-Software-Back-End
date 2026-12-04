@@ -43,7 +43,10 @@ const COOKIE = esProduccion
 const CLOCK_SKEW_MS = 60 * 1000
 const NONCE_TTL_MS = 2 * CLOCK_SKEW_MS + 10 * 1000
 const NONCE_MAX = 50_000
-const SEEN_EVERY_MS = 60 * 1000
+// Cada cuánto se guarda el último contacto del equipo. Además de mostrar "en línea" en el panel,
+// sirve para saber si un camarero sigue conectado (avisos de "listo" para cualquiera).
+const SEEN_EVERY_MS = 20 * 1000
+const ONLINE_MS = 70 * 1000 // sin pedidos en ese tiempo = equipo apagado, bloqueado o sin red
 
 const STAFF_IDLE_MS = 10 * 60 * 1000
 // La pantalla de caja queda abierta durante el turno (la usan varios); igual se
@@ -484,6 +487,7 @@ module.exports = deviceRouter
 module.exports.pairingHash = pairingHash
 module.exports.forgetKey = forgetKey
 module.exports.STAFF_IDLE_MS = STAFF_IDLE_MS
+module.exports.ONLINE_MS = ONLINE_MS
 // Para tableRouter (mesas y comandas): mismas guardas del equipo
 module.exports.deviceAuth = deviceAuth
 module.exports.requireStaff = requireStaff

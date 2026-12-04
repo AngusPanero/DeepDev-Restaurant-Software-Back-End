@@ -36,7 +36,8 @@ const Sale = require("../models/SaleSchema")
 const Employee = require("../models/EmployeeSchema")
 const { serverCurrency } = require("../models/TenantSchema")
 const cloudinary = require("../utils/cloudinary")
-const { deviceAuth, requireStaff, deviceLimiter, checkEmployeePin, checkSigner } = require("./deviceRouter")
+const { deviceAuth, requireStaff, deviceLimiter, checkEmployeePin, checkSigner, ONLINE_MS } = require("./deviceRouter")
+const Device = require("../models/DeviceSchema")
 const Reservation = require("../models/ReservationSchema")
 const { planReservations, sessionSpecial, priceSpecialLines } = require("./reservationRouter")
 const Payment = require("../models/PaymentSchema")
@@ -205,10 +206,13 @@ tableRouter.get("/device/tables", ...guards, async (req, res) => {
 })
 
 // Lo que cocina / barra marcó como listo y todavía no se sirvió: el aviso del camarero.
-// Le llega a quien abrió la mesa o mandó la comanda. Si NINGUNO de los dos es
-// camarero (la abrió y la mandó el encargado, la caja o el dueño), el aviso es
-// "para cualquiera": les llega a todos los camareros conectados, y en cuanto uno
-// lo marca como servido desaparece para todos (el estado está en la comanda).
+// Le llega a quien abrió la mesa o mandó la comanda. Pasa a ser "para cualquiera"
+// (les llega y les suena a todos los camareros conectados) cuando:
+//   - ninguno de los dos es camarero (la abrió y la mandó el encargado, la caja o el dueño), o
+//   - los camareros a cargo no están conectados: sin turno abierto en ningún equipo, o su
+//     equipo no habló con el servidor en los últimos 70 s (apagado, bloqueado, sin red).
+// En cuanto uno lo marca como servido desaparece para todos (el estado está en la comanda).
+// Si el camarero a cargo vuelve, el aviso vuelve a ser solo suyo.
 const READY_WINDOW_MS = 45 * 60 * 1000
 tableRouter.get("/device/ready", ...guards, async (req, res) => {
     try {
@@ -224,6 +228,7 @@ tableRouter.get("/device/ready", ...guards, async (req, res) => {
         // Quiénes son camareros (entre los que abrieron mesas o mandaron estas comandas). Solo
         // hace falta si el que pregunta es camarero: los avisos "para cualquiera" son para ellos.
         let waiters = null
+        let online = new Set()
         if (req.staff.role === "camarero" && orders.length) {
             const ids = new Set()
             for (const o of orders) {
@@ -233,22 +238,38 @@ tableRouter.get("/device/ready", ...guards, async (req, res) => {
             }
             const list = await Employee.find({ _id: { $in: [...ids] }, tenantId: req.device.tenantId, role: "camarero" }).select("_id").lean()
             waiters = new Set(list.map((e) => String(e._id)))
+            // De esos camareros, cuáles tienen hoy un turno abierto en un equipo de este local que sigue vivo
+            if (waiters.size) {
+                const now = new Date()
+                const live = await Device.find({
+                    tenantId: req.device.tenantId, branchId: req.device.branchId, status: "active",
+                    "staffSession.employeeId": { $in: [...waiters].map((id) => new mongoose.Types.ObjectId(id)) },
+                    "staffSession.expiresAt": { $gt: now },
+                    lastSeenAt: { $gte: new Date(now.getTime() - ONLINE_MS) },
+                }).select("+staffSession").limit(100).lean()
+                online = new Set(live.map((d) => String(d.staffSession.employeeId)))
+            }
+            online.add(String(me)) // el que pregunta está conectado, aunque su latido no se haya guardado todavía
         }
         const isWaiter = (id) => !!id && !!waiters?.has(String(id))
+        const isOnline = (id) => isWaiter(id) && online.has(String(id))
 
         const ready = []
         const out = [] // "No hay": cocina avisa que un plato pedido no se puede hacer (hasta que se anule)
         for (const o of orders) {
             const t = label.get(String(o.sessionId))
             const own = mine.has(String(o.sessionId)) || String(o.sentBy?.id) === String(me)
-            // Para cualquiera: ni quien abrió la mesa ni quien mandó la comanda es camarero
-            const shared = !own && waiters !== null && !isWaiter(t?.openedBy?.id) && !isWaiter(o.sentBy?.id)
+            // Para cualquiera: ningún camarero a cargo (abrió la mesa o mandó la comanda) está conectado.
+            // Cubre también el caso de que ninguno de los dos sea camarero.
+            const shared = !own && waiters !== null && !isOnline(t?.openedBy?.id) && !isOnline(o.sentBy?.id)
+            // Por qué: "offline" si había un camarero a cargo pero no está; si no, la mesa es del encargado / caja
+            const offline = shared ? [t?.openedBy, o.sentBy].filter((x) => isWaiter(x?.id)).map((x) => x.name).filter(Boolean) : []
             if (!own && !shared) continue
             for (const l of o.lines) {
                 if (l.voided || activeQty(l) <= 0 || l.kind === "set") continue
                 const item = {
                     id: String(l._id), orderId: String(o._id), tableKey: t.tableKey, tableLabel: t.tableLabel, name: l.name, qty: activeQty(l), at: l.kitchen?.at,
-                    ...(shared ? { shared: true, sentBy: o.sentBy?.name ?? "" } : {}),
+                    ...(shared ? { shared: true, sentBy: o.sentBy?.name ?? "", ...(offline.length ? { offline: [...new Set(offline)] } : {}) } : {}),
                 }
                 if (l.kitchen?.status === "sin_stock") { out.push({ ...item, by: l.kitchen.by?.name ?? "" }); continue }
                 if (l.kitchen?.status !== "listo" || l.served) continue
