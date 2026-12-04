@@ -43,6 +43,8 @@ const Payment = require("../models/PaymentSchema")
 const StripeEvent = require("../models/StripeEventSchema")
 const TableSession = require("../models/TableSessionSchema")
 const Sale = require("../models/SaleSchema")
+const Order = require("../models/OrderSchema")
+const Employee = require("../models/EmployeeSchema")
 const Branch = require("../models/BranchSchema")
 const Tenant = require("../models/TenantSchema")
 const { serverCurrency } = Tenant
@@ -806,6 +808,63 @@ stripeRouter.get("/device/sales", ...guards, deskOnly, async (req, res) => {
         return res.status(200).json({ date: day.ymd, currency: serverCurrency(), sales: list.map(saleOut) })
     } catch (error) {
         return fail(res, "Device sales list", error)
+    }
+})
+
+// ── Detalle de una mesa ya cobrada (para revisar qué se cobró) ───────────────
+// Por venta (?sale=) o por la cuenta de un cobro (?session=). Siempre del local
+// del equipo. Las comandas se guardan 30 días después del cierre: mientras
+// existan se muestran tal cual se enviaron (con anulaciones y cambios de precio);
+// después queda el resumen por plato que guarda la venta para siempre.
+// Solo lectura y solo Caja o dueño (deskOnly): no muestra datos de clientes.
+const detailLine = (l) => {
+    const voidedQty = l.voided ? l.qty : (l.voidedQty || 0)
+    return {
+        name: l.name, qty: l.qty, activeQty: Math.max(0, l.qty - voidedQty), unitCents: l.unitCents,
+        totalCents: l.unitCents * Math.max(0, l.qty - voidedQty), kind: l.kind || "item",
+        options: (l.options || []).map((op) => op.name).filter(Boolean), note: l.note || "",
+        setName: l.setRef?.setName ?? null, setStep: l.setRef?.stepName ?? null,
+        voids: ((l.voids || []).length ? l.voids : l.voided ? [l.voided] : []).map((v) => ({ qty: v.qty ?? l.qty, reason: v.reason ?? "", by: v.by?.name ?? "", at: v.at ?? null })),
+        priceChanges: (l.priceChanges || []).map((c) => ({ fromCents: c.fromCents, toCents: c.toCents, reason: c.reason ?? "", by: c.by?.name ?? "", at: c.at })),
+        moved: (l.moves || []).reduce((n, m) => n + (m.qty || 0), 0),
+        movedFrom: l.movedFrom?.tableLabel ?? null,
+    }
+}
+stripeRouter.get("/device/sales/detail", ...guards, deskOnly, async (req, res) => {
+    const { sale: saleId, session: sessionId } = req.query
+    const byId = typeof saleId === "string" && OBJECT_ID.test(saleId)
+    const bySession = typeof sessionId === "string" && OBJECT_ID.test(sessionId)
+    if (byId === bySession) return bad(res) // uno y solo uno
+    try {
+        const sale = await Sale.findOne({ ...scope(req), ...(byId ? { _id: saleId } : { sessionId }) }).lean()
+        if (!sale) return res.status(404).json({ code: "NOT_FOUND" })
+        const [orders, people] = await Promise.all([
+            Order.find({ ...scope(req), sessionId: sale.sessionId }).sort({ createdAt: 1 }).limit(200).lean(),
+            Employee.find({ tenantId: req.device.tenantId, _id: { $in: [sale.closedBy, ...(sale.payments || []).map((x) => x.byId)].filter(Boolean) } }).select("name").lean(),
+        ])
+        const name = new Map(people.map((e) => [String(e._id), e.name]))
+        res.set("Cache-Control", "no-store")
+        return res.status(200).json({
+            currency: serverCurrency(),
+            sale: {
+                ...saleOut(sale),
+                grossCents: (sale.totalCents || 0) + (sale.discountCents || 0),
+                totalCents: sale.totalCents, voidedCents: sale.voidedCents || 0,
+                discountLabel: sale.discount?.label ?? null,
+                closedBy: name.get(String(sale.closedBy)) ?? "",
+                payments: (sale.payments || []).map((x) => ({ method: x.method, amountCents: x.amountCents, tipCents: x.tipCents || 0, at: x.at, by: name.get(String(x.byId)) ?? "" })),
+                refunds: (sale.refunds || []).map((r) => ({ method: r.method, amountCents: r.amountCents, tipPartCents: r.tipPartCents || 0, reason: r.reason ?? "", at: r.at })),
+                items: (sale.items || []).map((i) => ({ name: i.name, qty: i.qty, totalCents: i.totalCents, kind: i.kind || "item" })),
+            },
+            orders: orders.map((o, i) => ({
+                n: i + 1, sentAt: o.createdAt, sentBy: o.sentBy?.name ?? "", movedFrom: o.movedFrom?.tableLabel ?? null,
+                lines: o.lines.map(detailLine),
+                reprints: (o.reprints || []).length,
+            })),
+            ordersExpired: orders.length === 0,
+        })
+    } catch (error) {
+        return fail(res, "Device sale detail", error)
     }
 })
 
