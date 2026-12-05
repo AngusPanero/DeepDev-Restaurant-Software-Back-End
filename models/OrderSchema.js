@@ -37,6 +37,9 @@ const VoidSchema = new mongoose.Schema(
         reason:     { type: String, maxlength: 160 },
         at:         Date,
         by:         { id: mongoose.Schema.Types.ObjectId, name: String },
+        // Sin internet: hecha en el equipo sin clave verificada por el servidor (queda para revisar)
+        offline:    { type: Boolean, default: false },
+        clientOpId: { type: String, maxlength: 40, default: null }, // una anulación reenviada no se aplica dos veces
     },
     { _id: false }
 );
@@ -164,6 +167,21 @@ const OrderSchema = new mongoose.Schema(
             default: [],
         },
         lastReprintAt: { type: Date, default: null },
+        // A qué comandera fue cada estación al enviar (lo decide el servidor: utils/printRouting.js).
+        // how: auto | regla | manual (lo cambió el camarero) | defecto | sin_impresora
+        printTargets: {
+            type: [new mongoose.Schema({
+                station:     { type: String, enum: ["cocina", "barra"], required: true },
+                printerId:   { type: mongoose.Schema.Types.ObjectId, ref: "Printer", default: null },
+                printerName: { type: String, maxlength: 60, default: null },
+                how:         { type: String, enum: ["auto", "regla", "manual", "defecto", "sin_impresora"], required: true },
+            }, { _id: false })],
+            default: [],
+        },
+        // Se avisó que parecía repetida (mismo producto a la misma mesa hace poco) y quien envió confirmó igual
+        duplicateConfirmed: { type: Boolean, default: false },
+        // Cargada sin internet: cuándo pasó en el local (la comanda llegó al servidor después)
+        offlineAt: { type: Date, default: null },
     },
     { timestamps: true, versionKey: false }
 );

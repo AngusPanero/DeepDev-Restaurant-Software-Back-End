@@ -51,6 +51,7 @@ const reservationRouter = require("./routes/reservationRouter")
 const stripeRouter = require("./routes/stripeRouter")
 const loyaltyRouter = require("./routes/loyaltyRouter")
 const metricsRouter = require("./routes/metricsRouter")
+const syncRouter = require("./routes/syncRouter")
 const loyaltyJobs = require("./jobs/loyaltyJobs")
 const { statusRoute, maintenanceGuard } = require("./middleware/maintenance")
 
@@ -97,7 +98,7 @@ app.use(cors({
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
     credentials: true,
     // X-Device-*: firma de los equipos del local (deviceRouter) · X-App-Build: versión de la app instalada
-    allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "X-Device-Ts", "X-Device-Nonce", "X-Device-Sig", "X-App-Build"]
+    allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "X-Device-Ts", "X-Device-Nonce", "X-Device-Sig", "X-App-Build", "X-Offline-At", "X-Offline-Seq"]
 }))
 
 // ─── Webhook de Stripe ────────────────────────────────────────────────────────
@@ -131,6 +132,7 @@ app.use(reservationRouter)
 app.use(stripeRouter)
 app.use(loyaltyRouter)
 app.use(metricsRouter)
+app.use(syncRouter)
 
 app.use((req, res) => {
     res.status(404).json({ code: "NOT_FOUND" })

@@ -104,6 +104,31 @@ const BranchSchema = new mongoose.Schema(
             keepDays:           { type: Number, min: 1, max: 365, default: 30 },   // días que se guarda (datos personales)
         },
 
+        // ── Pedidos repetidos ────────────────────────────────────────────────
+        // Mismo producto (con las mismas opciones) a la misma mesa dentro del plazo:
+        // se avisa antes de enviar. windowMin 0 = apagado. Las categorías de la lista no avisan
+        // (las bebidas se repiten a propósito: "otra ronda").
+        duplicateCheck: {
+            windowMin:       { type: Number, min: 0, max: 30, default: 5, validate: Number.isInteger },
+            skipCategoryIds: { type: [{ type: mongoose.Schema.Types.ObjectId, ref: "MenuCategory" }], default: [], validate: maxItems(50) },
+        },
+
+        // ── Destinos de impresión ────────────────────────────────────────────
+        // Reglas fijas del dueño (planta + estación → impresora) y la impresora por defecto.
+        // Lo demás se resuelve solo con la estación y las plantas de cada impresora.
+        printRouting: {
+            defaultPrinterId: { type: mongoose.Schema.Types.ObjectId, ref: "Printer", default: null },
+            routes: {
+                type: [new mongoose.Schema({
+                    floorKey:  { type: String, required: true, match: /^[a-z0-9-]{1,24}$/ },
+                    station:   { type: String, enum: ["cocina", "barra"], required: true },
+                    printerId: { type: mongoose.Schema.Types.ObjectId, ref: "Printer", required: true },
+                }, { _id: false })],
+                default: [],
+                validate: maxItems(20),
+            },
+        },
+
         status: { type: String, enum: ["active", "inactive"], default: "active", index: true },
     },
     { timestamps: true, versionKey: false }

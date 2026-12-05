@@ -23,6 +23,7 @@ const Employee = require("../models/EmployeeSchema")
 const Printer = require("../models/PrinterSchema")
 const Device = require("../models/DeviceSchema")
 const FloorPlan = require("../models/FloorPlanSchema")
+const { MenuCategory } = require("../models/MenuItemSchema")
 const { pairingHash, forgetKey } = require("./deviceRouter")
 const { ROLES_WITH_ACCOUNT } = Employee
 const { LANGUAGES, isValidTimeZone } = Branch
@@ -45,6 +46,12 @@ const STAFF_ROLES = ["encargado", "caja", "camarero", "cocina", "barra", "repart
 
 // ─── Esquemas ─────────────────────────────────────────────────────────────────
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/
+const FLOOR_KEY = /^[a-z0-9-]{1,24}$/
+// Keys de las plantas del plano de un local (para validar lo que manda el panel)
+const floorKeysOf = async (tenantId, branchId) => {
+    const plan = await FloorPlan.findOne({ tenantId, branchId }).select("floors.key").lean()
+    return new Set((plan?.floors || []).map((f) => f.key))
+}
 const YMD = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/
 const pinField = z.string().regex(EMPLOYEE_PIN_REGEX, "La clave tiene 4 a 6 dígitos")
 const emailField = z.string().trim().toLowerCase().max(254).regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, "Email inválido")
@@ -103,10 +110,29 @@ const branchPatchSchema = z.strictObject({
         lastOrderMinutes: z.number().int().min(0).max(180).optional(),
         maxOrdersPer15Min: z.number().int().min(1).max(500).nullable().optional(),
     }).optional(),
+    // Aviso de pedido repetido: plazo en minutos (0 = apagado) y categorías que no avisan
+    duplicateCheck: z.strictObject({
+        windowMin: z.number().int().min(0).max(30),
+        skipCategoryIds: z.array(objectId).max(50),
+    }).optional(),
+    // Destinos de impresión: impresora por defecto y reglas fijas planta + estación → impresora
+    printRouting: z.strictObject({
+        defaultPrinterId: objectId.nullable(),
+        routes: z.array(z.strictObject({
+            floorKey: z.string().regex(FLOOR_KEY),
+            station: z.enum(["cocina", "barra"]),
+            printerId: objectId,
+        })).max(20).refine((v) => new Set(v.map((x) => `${x.floorKey}:${x.station}`)).size === v.length, "Regla repetida"),
+    }).optional(),
 }).refine((v) => Object.keys(v).length > 0, "Sin cambios")
 
 const printerCreateSchema = z.strictObject({ name: line(2, 60), station: z.enum(STATIONS).optional() })
-const printerPatchSchema = z.strictObject({ name: line(2, 60).optional(), station: z.enum(STATIONS).optional() })
+const printerPatchSchema = z.strictObject({
+    name: line(2, 60).optional(),
+    station: z.enum(STATIONS).optional(),
+    floorKeys: z.array(z.string().regex(FLOOR_KEY)).max(5).optional(), // vacío = todas las plantas
+    primary: z.boolean().optional(),
+})
     .refine((v) => Object.keys(v).length > 0, "Sin cambios")
 
 const employeeCreateSchema = z.strictObject({
@@ -149,12 +175,14 @@ const ownerMailLang = (req) => pickLanguage(MAIL_LANG_BY_COUNTRY[req.restaurant.
 adminRouter.get("/admin/overview", ...ownerGuards, async (req, res) => {
     try {
         const tenantId = req.tenant.tenantId
-        const [branches, printers, employees, devices] = await Promise.all([
-            Branch.find({ tenantId }).select("name address timezone languages physicallyClosed ordering status").sort({ createdAt: 1 }).limit(40).lean(),
-            Printer.find({ tenantId }).select("branchId name station model keyPrefix status lastSeenAt lastJobAt failedJobs").sort({ createdAt: 1 }).limit(200).lean(),
+        const [branches, printers, employees, devices, plans] = await Promise.all([
+            Branch.find({ tenantId }).select("name address timezone languages physicallyClosed ordering status duplicateCheck printRouting").sort({ createdAt: 1 }).limit(40).lean(),
+            Printer.find({ tenantId }).select("branchId name station floorKeys primary model keyPrefix status lastSeenAt lastJobAt failedJobs").sort({ createdAt: 1 }).limit(200).lean(),
             Employee.find({ tenantId }).select("name role branchIds active pinLockedUntil pinUpdatedAt").sort({ role: 1, name: 1 }).limit(500).lean(),
             Device.find({ tenantId, status: { $ne: "revoked" } }).select("branchId name kind status pairingExpiresAt pairedAt lastSeenAt").sort({ createdAt: 1 }).limit(600).lean(),
+            FloorPlan.find({ tenantId }).select("branchId floors.key floors.name").limit(40).lean(),
         ])
+        const floorsOf = (branchId) => (plans.find((p) => String(p.branchId) === String(branchId))?.floors || []).map((f) => ({ key: f.key, name: f.name }))
         const r = req.restaurant
         res.set("Cache-Control", "no-store")
         return res.status(200).json({
@@ -174,9 +202,19 @@ adminRouter.get("/admin/overview", ...ownerGuards, async (req, res) => {
                     lastOrderMinutes: b.ordering?.lastOrderMinutes ?? 30, maxOrdersPer15Min: b.ordering?.maxOrdersPer15Min ?? null,
                     pausedUntil: b.ordering?.pausedUntil || null, pauseReason: b.ordering?.pauseReason || null,
                 },
+                floors: floorsOf(b._id),
+                duplicateCheck: {
+                    windowMin: b.duplicateCheck?.windowMin ?? 5,
+                    skipCategoryIds: (b.duplicateCheck?.skipCategoryIds || []).map(String),
+                },
+                printRouting: {
+                    defaultPrinterId: b.printRouting?.defaultPrinterId ? String(b.printRouting.defaultPrinterId) : null,
+                    routes: (b.printRouting?.routes || []).map((x) => ({ floorKey: x.floorKey, station: x.station, printerId: String(x.printerId) })),
+                },
             })),
             printers: printers.map((p) => ({
                 id: String(p._id), branchId: String(p.branchId), name: p.name, station: p.station, model: p.model,
+                floorKeys: p.floorKeys || [], primary: !!p.primary,
                 keyPrefix: p.keyPrefix, status: p.status, lastSeenAt: p.lastSeenAt, lastJobAt: p.lastJobAt, failedJobs: p.failedJobs,
             })),
             employees: employees.filter((e) => e.role !== "admin").map((e) => ({
@@ -273,6 +311,26 @@ adminRouter.patch("/admin/branches/:branchId", ...ownerGuards, validId("branchId
     if (d.ordering) for (const [k, v] of Object.entries(d.ordering)) if (v !== undefined) set[`ordering.${k}`] = v
 
     try {
+        // Lo que llega con ids se valida contra la base: categorías del restaurante,
+        // impresoras activas (y no de caja) de ESTE local y plantas de su plano
+        if (d.duplicateCheck) {
+            const ids = unique(d.duplicateCheck.skipCategoryIds)
+            const n = ids.length ? await MenuCategory.countDocuments({ _id: { $in: ids }, tenantId: req.tenant.tenantId }) : 0
+            if (n !== ids.length) return res.status(400).json({ code: "VALIDATION_ERROR" })
+            set["duplicateCheck.windowMin"] = d.duplicateCheck.windowMin
+            set["duplicateCheck.skipCategoryIds"] = ids
+        }
+        if (d.printRouting) {
+            const pr = d.printRouting
+            const ids = unique([...(pr.defaultPrinterId ? [pr.defaultPrinterId] : []), ...pr.routes.map((x) => x.printerId)])
+            const [okPrinters, floors] = await Promise.all([
+                ids.length ? Printer.countDocuments({ _id: { $in: ids }, tenantId: req.tenant.tenantId, branchId: req.params.branchId, status: "active", station: { $ne: "caja" } }) : 0,
+                floorKeysOf(req.tenant.tenantId, req.params.branchId),
+            ])
+            if (okPrinters !== ids.length || pr.routes.some((x) => !floors.has(x.floorKey))) return res.status(400).json({ code: "VALIDATION_ERROR" })
+            set["printRouting.defaultPrinterId"] = pr.defaultPrinterId
+            set["printRouting.routes"] = pr.routes.map((x) => ({ floorKey: x.floorKey, station: x.station, printerId: x.printerId }))
+        }
         const branch = await Branch.findOneAndUpdate(
             { _id: req.params.branchId, tenantId: req.tenant.tenantId },
             { $set: set },
@@ -379,12 +437,23 @@ adminRouter.post("/admin/branches/:branchId/printers", ...ownerGuards, validId("
 adminRouter.patch("/admin/printers/:printerId", ...ownerGuards, validId("printerId"), async (req, res) => {
     const parsed = printerPatchSchema.safeParse(req.body)
     if (!parsed.success) return badRequest(res, parsed.error)
+    const d = parsed.data
     const set = {}
-    if (parsed.data.name) set.name = parsed.data.name
-    if (parsed.data.station) set.station = parsed.data.station
+    if (d.name) set.name = d.name
+    if (d.station) set.station = d.station
+    if (d.primary !== undefined) set.primary = d.primary
     try {
-        const r = await Printer.updateOne({ _id: req.params.printerId, tenantId: req.tenant.tenantId, status: "active" }, { $set: set }, { runValidators: true })
+        const printer = await Printer.findOne({ _id: req.params.printerId, tenantId: req.tenant.tenantId, status: "active" }).select("branchId").lean()
+        if (!printer) return res.status(404).json({ code: "NOT_FOUND" })
+        if (d.floorKeys) {
+            const keys = unique(d.floorKeys)
+            const floors = await floorKeysOf(req.tenant.tenantId, printer.branchId)
+            if (keys.some((k) => !floors.has(k))) return res.status(400).json({ code: "VALIDATION_ERROR" })
+            set.floorKeys = keys
+        }
+        const r = await Printer.updateOne({ _id: printer._id, tenantId: req.tenant.tenantId, status: "active" }, { $set: set }, { runValidators: true })
         if (!r.matchedCount) return res.status(404).json({ code: "NOT_FOUND" })
+        await audit(req, "impresoras", "ok", `edición impresora ${printer._id}: ${Object.keys(set).join(", ")}`)
         return res.status(200).json({ ok: true })
     } catch (error) {
         if (error?.code === 11000) return res.status(409).json({ code: "PRINTER_NAME_IN_USE" })

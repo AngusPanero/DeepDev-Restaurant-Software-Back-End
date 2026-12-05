@@ -38,6 +38,8 @@ const { serverCurrency } = require("../models/TenantSchema")
 const cloudinary = require("../utils/cloudinary")
 const { deviceAuth, requireStaff, deviceLimiter, checkEmployeePin, checkSigner, ONLINE_MS } = require("./deviceRouter")
 const Device = require("../models/DeviceSchema")
+const { loadPrintCtx, printTargetsFor, resolvePrinter } = require("../utils/printRouting")
+const { recordConflict } = require("../models/DeviceOpSchema")
 const Reservation = require("../models/ReservationSchema")
 const { planReservations, sessionSpecial, priceSpecialLines } = require("./reservationRouter")
 const Payment = require("../models/PaymentSchema")
@@ -118,6 +120,7 @@ const sessionOut = (s) => s && ({
     totalCents: s.totalCents, paidCents: s.paidCents, tipCents: s.tipCents,
     openedAt: s.openedAt, openedBy: s.openedBy?.name ?? "", openedById: s.openedBy?.id ? String(s.openedBy.id) : null, touchedAt: s.touchedAt ?? null,
     reservationId: s.reservationId ? String(s.reservationId) : null,
+    floorKey: s.floorKey || null,
     idleReleaseMs: IDLE_EMPTY_MS,
     payments: (s.payments || []).map((p) => ({
         id: String(p._id), method: p.method, amountCents: p.amountCents, tipCents: p.tipCents, at: p.at, by: p.by?.name ?? "",
@@ -152,6 +155,8 @@ const orderOut = (o) => ({
     })),
     movedFrom: o.movedFrom ? { tableLabel: o.movedFrom.tableLabel } : null,
     reprints: (o.reprints || []).map((r) => ({ stations: r.stations, at: r.at, by: r.by?.name ?? "" })),
+    print: (o.printTargets || []).map((t) => ({ station: t.station, printerName: t.printerName, how: t.how })),
+    duplicateConfirmed: !!o.duplicateConfirmed,
 })
 
 // Platos agotados en este local (ids): los equipos los actualizan sin recargar la carta
@@ -288,11 +293,12 @@ tableRouter.get("/device/ready", ...guards, async (req, res) => {
 tableRouter.get("/device/menu", ...guards, async (req, res) => {
     try {
         const { tenantId, branchId } = scope(req)
-        const [branch, categories, items, sets] = await Promise.all([
+        const [branch, categories, items, sets, printing] = await Promise.all([
             Branch.findOne({ _id: branchId, tenantId }).select("languages timezone").lean(),
             MenuCategory.find({ tenantId, active: true }).sort({ position: 1 }).limit(60).lean(),
             MenuItem.find({ tenantId, active: true, $or: [{ branchIds: { $size: 0 } }, { branchIds: branchId }] }).sort({ position: 1 }).limit(500).lean(),
             MenuSet.find(branchSetsFilter(tenantId, branchId)).sort({ position: 1 }).limit(30).lean(),
+            loadPrintCtx(tenantId, branchId),
         ])
         const catIds = new Set(categories.map((c) => String(c._id)))
         const itemIds = new Set(items.filter((i) => catIds.has(String(i.categoryId))).map((i) => String(i._id)))
@@ -312,6 +318,9 @@ tableRouter.get("/device/menu", ...guards, async (req, res) => {
                 days: st.days, from: st.from, to: st.to, availableNow: setAvailableNow(st, branch?.timezone),
                 steps: st.steps.map((sp) => ({ key: sp.key, names: sp.names, min: sp.min, max: sp.max, itemIds: sp.itemIds.map(String).filter((id) => itemIds.has(id)) })),
             })),
+            // Comanderas del local y sus reglas: el equipo muestra "Se imprime en…" antes de enviar
+            // (solo nombre, estación y plantas: nada de claves ni estado técnico)
+            printing,
         })
     } catch (error) {
         return fail(res, "Device menu", error)
@@ -342,7 +351,7 @@ tableRouter.get("/device/tables/:tableKey", ...guards, validTable, async (req, r
 // ═════════════════════════════════════════════════════════════════════════════
 //  Abrir mesa
 // ═════════════════════════════════════════════════════════════════════════════
-const openSchema = z.strictObject({ guests: z.number().int().min(1).max(50) })
+const openSchema = z.strictObject({ guests: z.number().int().min(1).max(50), clientOpId: z.string().regex(UUID).optional() })
 
 tableRouter.post("/device/tables/:tableKey/open", ...guards, validTable, async (req, res) => {
     const parsed = openSchema.safeParse(req.body)
@@ -354,7 +363,8 @@ tableRouter.post("/device/tables/:tableKey/open", ...guards, validTable, async (
         try {
             const s = await TableSession.create({
                 ...scope(req), tableKey: req.params.tableKey, tableLabel: table.label, floorKey: table.floorKey,
-                guests: parsed.data.guests, openedBy: who(req), openedAt: new Date(),
+                guests: parsed.data.guests, openedBy: who(req), openedAt: req.offline?.at ?? new Date(),
+                openOpId: parsed.data.clientOpId ?? null,
             })
             // No impide abrir: si hay una reserva en la próxima hora (o ya pasada su hora), se avisa hasta cuándo
             const soon = await Reservation.findOne({
@@ -364,8 +374,25 @@ tableRouter.post("/device/tables/:tableKey/open", ...guards, validTable, async (
             const upcoming = soon ? { startAt: soon.startAt, guests: soon.guests, name: soon.name, special: soon.special?.title ?? null } : null
             return res.status(201).json({ session: sessionOut(s), upcoming })
         } catch (error) {
-            if (error?.code === 11000) return res.status(409).json({ code: "TABLE_BUSY" })
-            throw error
+            if (error?.code !== 11000) throw error
+            // La misma apertura que vuelve a llegar (se cortó antes de la respuesta): es esta cuenta
+            if (parsed.data.clientOpId) {
+                const same = await openSession(req).lean()
+                if (same && same.openOpId === parsed.data.clientOpId) return res.status(200).json({ session: sessionOut(same), duplicate: true })
+            }
+            // Sin internet, la misma mesa se abrió en dos equipos: se junta todo en la cuenta que ya está
+            if (req.offline) {
+                const cur = await openSession(req).lean()
+                if (cur) {
+                    await recordConflict(req, {
+                        kind: "table_merged", clientOpId: parsed.data.clientOpId ?? null, tableKey: req.params.tableKey, tableLabel: table.label,
+                        summary: `La mesa ${table.label} se abrió en dos equipos sin internet. Quedó una sola cuenta (abierta por ${cur.openedBy?.name || "otro equipo"}) y se suma todo ahí. Revisá los comensales: ${cur.guests} y ${parsed.data.guests}.`,
+                        by: who(req),
+                    })
+                    return res.status(200).json({ session: sessionOut(cur), merged: true })
+                }
+            }
+            return res.status(409).json({ code: "TABLE_BUSY" })
         }
     } catch (error) {
         return fail(res, "Device open table", error)
@@ -408,7 +435,54 @@ const orderSchema = z.strictObject({
     signer: signerSchema.optional(),
     // Ya se imprimió el recibo y no hay nada pagado: hay que confirmar para sumar (la mesa sale de "esperando cobro")
     confirmPending: z.boolean().default(false),
+    // Se avisó que parecía repetida y quien envía confirma que es otra ronda
+    confirmDuplicate: z.boolean().default(false),
+    // Cuenta que veía el equipo al cargarla (sin internet): si la mesa ya es otra cuenta, no se suma sola
+    sessionId: z.string().regex(OBJECT_ID).optional(),
+    // Destino elegido a mano para esta comanda (solo cambia a qué comandera va cada estación)
+    print: z.array(z.strictObject({ station: z.enum(["cocina", "barra"]), printerId: z.string().regex(OBJECT_ID) })).max(2).optional(),
 })
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Pedidos repetidos: lo mismo a la misma mesa hace poco (el cliente se lo pidió a
+// dos camareros). Se compara línea por línea: mismo producto con las mismas
+// opciones, o el mismo menú. Los platos de adentro de un menú no cuentan solos.
+// ─────────────────────────────────────────────────────────────────────────────
+const DUP_DEFAULT_MIN = 5
+const lineSig = (l) => {
+    if (l.kind === "set") return `set:${String(l.setRef?.setId ?? l.itemId)}`
+    if (l.setRef) return null
+    const opts = (l.options || []).map((o) => `${o.groupKey}.${o.optionKey}`).sort().join(",")
+    return `item:${String(l.itemId)}|${opts}`
+}
+async function findRepeats({ tenantId, sessionId, lines, windowMin, skip, excludeOrderId }) {
+    const since = new Date(Date.now() - windowMin * 60_000)
+    const recent = await Order.find({ tenantId, sessionId, createdAt: { $gte: since }, ...(excludeOrderId ? { _id: { $ne: excludeOrderId } } : {}) })
+        .select("lines sentBy createdAt").sort({ createdAt: -1 }).limit(30).lean()
+    const prev = new Map()
+    for (const o of recent) {
+        for (const l of o.lines) {
+            const sig = lineSig(l)
+            const q = activeQty(l)
+            if (!sig || q <= 0) continue
+            const p = prev.get(sig) || { qty: 0, at: o.createdAt, by: o.sentBy?.name ?? "" }
+            p.qty += q
+            if (o.createdAt > p.at) { p.at = o.createdAt; p.by = o.sentBy?.name ?? "" }
+            prev.set(sig, p)
+        }
+    }
+    const out = new Map()
+    for (const l of lines) {
+        const sig = lineSig(l)
+        if (!sig || skip(l)) continue
+        const p = prev.get(sig)
+        if (!p) continue
+        const cur = out.get(sig) || { sig, name: l.name, qty: 0, prevQty: p.qty, minutesAgo: Math.max(0, Math.floor((Date.now() - new Date(p.at).getTime()) / 60_000)), by: p.by }
+        cur.qty += l.qty
+        out.set(sig, cur)
+    }
+    return [...out.values()].slice(0, 20)
+}
 
 // Quién hace la acción: el empleado con sesión en el equipo o, desde la caja,
 // quien firma con su propia clave. En tablets de sala no se acepta firma ajena.
@@ -498,7 +572,7 @@ function priceLines(input, itemsById, langs, setsById) {
 tableRouter.post("/device/tables/:tableKey/orders", ...guards, validTable, async (req, res) => {
     const parsed = orderSchema.safeParse(req.body)
     if (!parsed.success) return bad(res)
-    const { clientOpId, lines: input, signer, confirmPending } = parsed.data
+    const { clientOpId, lines: input, signer, confirmPending, confirmDuplicate, sessionId: expected, print: printOverrides = [] } = parsed.data
     const { tenantId, branchId } = scope(req)
     try {
         // Reenvío de la misma comanda (corte de wifi): se devuelve la ya guardada
@@ -508,10 +582,14 @@ tableRouter.post("/device/tables/:tableKey/orders", ...guards, validTable, async
             return res.status(200).json({ order: orderOut(again), duplicate: true })
         }
 
-        const session = await openSession(req).select("_id billRequest paidCents totalCents reservationId").lean()
+        const session = await openSession(req).select("_id billRequest paidCents totalCents reservationId floorKey orderRev tableLabel").lean()
         if (!session) return res.status(409).json({ code: "TABLE_NOT_OPEN" })
+        // La comanda se cargó para una cuenta que ya no es la de la mesa (se cobró y se abrió otra)
+        if (expected && String(session._id) !== expected) return res.status(409).json({ code: "SESSION_CHANGED" })
+        // Sin internet ya no hay a quién preguntarle: se suma y queda para revisar
+        const lateAfterReceipt = !!(req.offline && session.billRequest && session.paidCents === 0)
         // Recibo entregado y nada pagado: avisar antes de sumar (lo valida el back para todos los equipos)
-        if (session.billRequest && session.paidCents === 0 && !confirmPending) {
+        if (session.billRequest && session.paidCents === 0 && !confirmPending && !req.offline) {
             return res.status(409).json({ code: "BILL_PENDING", printedAt: session.billRequest.printedAt ?? session.billRequest.at, totalCents: session.totalCents })
         }
         const actor = await actorFor(req, signer)
@@ -532,7 +610,7 @@ tableRouter.post("/device/tables/:tableKey/orders", ...guards, validTable, async
         const setIds = [...new Set(cartaInput.filter((l) => l.set).map((l) => l.set.setId))]
         const [items, branch, activeCats, sets] = await Promise.all([
             MenuItem.find({ _id: { $in: ids }, tenantId, active: true, $or: [{ branchIds: { $size: 0 } }, { branchIds: branchId }] }).lean(),
-            Branch.findOne({ _id: branchId, tenantId }).select("languages timezone").lean(),
+            Branch.findOne({ _id: branchId, tenantId }).select("languages timezone duplicateCheck").lean(),
             MenuCategory.find({ tenantId, active: true }).select("_id").lean(),
             setIds.length ? MenuSet.find({ ...branchSetsFilter(tenantId, branchId), _id: { $in: setIds } }).lean() : [],
         ])
@@ -546,11 +624,28 @@ tableRouter.post("/device/tables/:tableKey/orders", ...guards, validTable, async
         const priced = { lines: [...cartaPriced.lines, ...resPriced.lines], total: cartaPriced.total + resPriced.total }
         if (priced.lines.length > ORDER_LIMITS.lines) return bad(res)
 
+        // ¿Ya se le mandó lo mismo a esta mesa hace poco? Con la config del local (0 = apagado)
+        const windowMin = branch?.duplicateCheck?.windowMin ?? DUP_DEFAULT_MIN
+        const skipCats = new Set((branch?.duplicateCheck?.skipCategoryIds || []).map(String))
+        const resLines = new Set(resPriced.lines) // extras del menú especial de la reserva: no se comparan
+        const skip = (l) => resLines.has(l) || (l.kind === "item" && skipCats.has(String(itemsById.get(String(l.itemId))?.categoryId ?? "")))
+        const dupArgs = { tenantId, sessionId: session._id, lines: priced.lines, windowMin, skip }
+        let repeats = windowMin > 0 ? await findRepeats(dupArgs) : []
+        // Sin internet tampoco se pregunta: se manda y queda como posible pedido doble para el encargado
+        if (repeats.length && !confirmDuplicate && !req.offline) return res.status(409).json({ code: "DUPLICATE_SUSPECT", windowMin, repeats })
+
+        // A qué comandera va cada estación (todavía no se imprime: queda guardado para la impresión)
+        const printCtx = await loadPrintCtx(tenantId, branchId)
+        const targets = printTargetsFor(priced.lines, session.floorKey, printCtx, printOverrides)
+
         let order
         try {
             order = await Order.create({
                 tenantId, branchId, sessionId: session._id, tableKey: req.params.tableKey, clientOpId,
                 lines: priced.lines, totalCents: priced.total, sentBy: actor.who, deviceId: req.device._id,
+                printTargets: targets.map(({ station, printerId, printerName, how }) => ({ station, printerId, printerName, how })),
+                duplicateConfirmed: repeats.length > 0 && !!confirmDuplicate,
+                offlineAt: req.offline?.at ?? null,
             })
         } catch (error) {
             if (error?.code === 11000) {
@@ -559,14 +654,53 @@ tableRouter.post("/device/tables/:tableKey/orders", ...guards, validTable, async
             }
             throw error
         }
-        // Suma a la cuenta solo si sigue abierta; si la cerraron en el medio, se deshace.
+        // Suma a la cuenta solo si sigue abierta y nadie mandó otra comanda en el medio
+        // (orderRev). Si otra entró, se vuelve a chequear contra ella: así dos camareros
+        // enviando lo mismo a la vez no pasan los dos el aviso de repetido.
         // Con algo nuevo, el recibo impreso ya no sirve: la mesa sale de "esperando cobro".
-        const updated = await TableSession.findOneAndUpdate({ _id: session._id, status: "open" }, { $inc: { totalCents: priced.total }, $set: { billRequest: null } }, { returnDocument: "after" }).lean()
+        let rev = session.orderRev || 0
+        let updated = null
+        for (let attempt = 0; attempt < 4 && !updated; attempt++) {
+            updated = await TableSession.findOneAndUpdate(
+                { _id: session._id, status: "open", orderRev: rev || { $in: [0, null] } },
+                { $inc: { totalCents: priced.total, orderRev: 1 }, $set: { billRequest: null } },
+                { returnDocument: "after" }
+            ).lean()
+            if (updated) break
+            const cur = await TableSession.findOne({ _id: session._id }).select("status orderRev").lean()
+            if (!cur || cur.status !== "open") {
+                await Order.deleteOne({ _id: order._id })
+                return res.status(409).json({ code: "TABLE_NOT_OPEN" })
+            }
+            if (windowMin > 0 && !confirmDuplicate && !req.offline) {
+                repeats = await findRepeats({ ...dupArgs, excludeOrderId: order._id })
+                if (repeats.length) {
+                    await Order.deleteOne({ _id: order._id })
+                    return res.status(409).json({ code: "DUPLICATE_SUSPECT", windowMin, repeats })
+                }
+            }
+            rev = cur.orderRev || 0
+        }
         if (!updated) {
             await Order.deleteOne({ _id: order._id })
-            return res.status(409).json({ code: "TABLE_NOT_OPEN" })
+            return res.status(409).json({ code: "ORDER_BUSY" })
         }
-        return res.status(201).json({ order: orderOut(order), session: sessionOut(updated) })
+        if (req.offline && repeats.length) {
+            await recordConflict(req, {
+                kind: "duplicate_offline", clientOpId, tableKey: req.params.tableKey, tableLabel: session.tableLabel,
+                summary: `Posible pedido doble en la mesa ${session.tableLabel}: ${repeats.map((x) => `${x.qty}× ${x.name}`).join(", ")} ya se había pedido ${repeats[0].minutesAgo < 1 ? "hacía menos de un minuto" : `${repeats[0].minutesAgo} min antes`}${repeats[0].by ? ` (${repeats[0].by})` : ""}. Se cargó sin internet: confirmá con la mesa y anulá si sobra.`,
+                lines: repeats.map((x) => ({ name: x.name, qty: x.qty })), by: actor.who,
+            })
+        }
+        if (lateAfterReceipt) {
+            await recordConflict(req, {
+                kind: "after_receipt", clientOpId, tableKey: req.params.tableKey, tableLabel: session.tableLabel,
+                summary: `En la mesa ${session.tableLabel} se sumó una comanda sin internet después de imprimir el recibo. Hay que imprimir el recibo de nuevo antes de cobrar.`,
+                lines: priced.lines.filter((l) => !l.setRef).map((l) => ({ name: l.name, qty: l.qty })), by: actor.who,
+            })
+        }
+        if (order.duplicateConfirmed) console.info(`Comanda repetida confirmada · mesa ${req.params.tableKey} · ${repeats.map((x) => x.name).join(", ")} · por ${actor.who?.name ?? "?"}`)
+        return res.status(201).json({ order: orderOut(order), session: sessionOut(updated), print: { ready: false, targets } })
     } catch (error) {
         return fail(res, "Device send order", error)
     }
@@ -581,7 +715,9 @@ const voidSchema = z.strictObject({
     reasonCode: z.enum(Object.keys(VOID_REASONS)),
     note: cleanText(120).optional(),
     qty: z.number().int().min(1).max(ORDER_LIMITS.qty).optional(), // sin qty = todo lo que queda
-    pin: pinSchema,
+    // Sin internet el servidor no puede verificar la clave en el momento: va sin clave y queda para revisar
+    pin: pinSchema.optional(),
+    clientOpId: z.string().regex(UUID).optional(), // reenvío de la misma anulación: no se aplica dos veces
 }).refine((v) => v.reasonCode !== "otro" || (v.note && v.note.length >= 3), "Detalle")
 
 const activeQty = (l) => (l.voided ? 0 : l.qty - (l.voidedQty || 0))
@@ -589,10 +725,22 @@ const activeQty = (l) => (l.voided ? 0 : l.qty - (l.voidedQty || 0))
 tableRouter.post("/device/tables/:tableKey/orders/:orderId/lines/:lineId/void", ...guards, validTable, validIds("orderId", "lineId"), async (req, res) => {
     const parsed = voidSchema.safeParse(req.body)
     if (!parsed.success) return bad(res)
-    const { reasonCode, note, pin } = parsed.data
+    const { reasonCode, note, pin, clientOpId: voidOp } = parsed.data
     try {
-        const check = await checkEmployeePin(req.staff.id, req.device.tenantId, pin)
-        if (!check.ok) return res.status(check.status).json(check.body)
+        // Con internet la clave es obligatoria. Sin internet (operación que sube después) se acepta sin clave
+        if (!pin && !req.offline) return bad(res)
+        if (pin) {
+            const check = await checkEmployeePin(req.staff.id, req.device.tenantId, pin)
+            if (!check.ok) return res.status(check.status).json(check.body)
+        }
+        // La misma anulación que vuelve a llegar (se cortó la conexión antes de la respuesta)
+        if (voidOp) {
+            const done = await Order.findOne({ _id: req.params.orderId, ...scope(req), "lines.voids.clientOpId": voidOp }).select("_id").lean()
+            if (done) {
+                const s = await openSession(req).lean()
+                return res.status(200).json({ session: s ? sessionOut(s) : null, duplicate: true })
+            }
+        }
 
         const session = await openSession(req).select("_id totalCents paidCents pendingCents discount").lean()
         if (!session) return res.status(409).json({ code: "TABLE_NOT_OPEN" })
@@ -611,7 +759,8 @@ tableRouter.post("/device/tables/:tableKey/orders/:orderId/lines/:lineId/void", 
 
         const entry = {
             reasonCode, reason: note ? `${VOID_REASONS[reasonCode]}: ${note}` : VOID_REASONS[reasonCode],
-            at: new Date(), by: who(req),
+            at: req.offline?.at ?? new Date(), by: who(req),
+            offline: !pin, clientOpId: voidOp ?? null,
         }
 
         let amount, marked, undo
@@ -662,7 +811,15 @@ tableRouter.post("/device/tables/:tableKey/orders/:orderId/lines/:lineId/void", 
             await undo()
             return res.status(409).json({ code: "TABLE_CHANGED" })
         }
-        console.info(`Anulación · mesa ${req.params.tableKey} · ${line.name} · ${entry.reason} · por ${req.staff.name}`)
+        console.info(`Anulación${entry.offline ? " sin internet" : ""} · mesa ${req.params.tableKey} · ${line.name} · ${entry.reason} · por ${req.staff.name}`)
+        if (entry.offline) {
+            const prepared = line.kitchen?.status === "listo"
+            await recordConflict(req, {
+                kind: "void_offline", clientOpId: voidOp ?? null, tableKey: req.params.tableKey, tableLabel: updated.tableLabel,
+                summary: `${req.staff.name} anuló sin internet ${line.kind === "set" ? "un menú" : `${parsed.data.qty ?? remaining} de ${line.name}`} en la mesa ${updated.tableLabel} (${entry.reason})${prepared ? ". Cocina ya lo había marcado como listo: va a merma" : ""}. Sin clave verificada: revisalo.`,
+                lines: [{ name: line.name, qty: line.kind === "set" ? 1 : (parsed.data.qty ?? remaining) }], by: who(req),
+            })
+        }
         return res.status(200).json({ session: sessionOut(updated) })
     } catch (error) {
         return fail(res, "Device void line", error)
@@ -940,15 +1097,22 @@ tableRouter.post("/device/tables/:tableKey/orders/:orderId/reprint", ...guards, 
     if (!parsed.success) return bad(res)
     const { target, clientOpId } = parsed.data
     try {
-        const session = await openSession(req).select("_id tableLabel").lean()
+        const session = await openSession(req).select("_id tableLabel floorKey").lean()
         if (!session) return res.status(409).json({ code: "TABLE_NOT_OPEN" })
         // La comanda tiene que ser de la cuenta abierta de ESTA mesa y de este local
         const order = await Order.findOne({ _id: req.params.orderId, ...scope(req), sessionId: session._id }).lean()
         if (!order) return res.status(404).json({ code: "NOT_FOUND" })
         if ((order.reprints || []).some((r) => r.clientOpId === clientOpId)) return res.status(200).json({ duplicate: true, printer: { ready: false } })
 
-        const tickets = reprintTickets(order, REPRINT_TARGETS[target])
-        if (!tickets.length) return res.status(409).json({ code: "NOTHING_TO_PRINT" })
+        const found = reprintTickets(order, REPRINT_TARGETS[target])
+        if (!found.length) return res.status(409).json({ code: "NOTHING_TO_PRINT" })
+        // Misma comandera que el envío original; si ya no existe, la que corresponda hoy
+        const printCtx = await loadPrintCtx(scope(req).tenantId, scope(req).branchId)
+        const tickets = found.map((t) => {
+            const orig = (order.printTargets || []).find((x) => x.station === t.station)
+            const r = resolvePrinter(printCtx, session.floorKey, t.station, orig?.printerId ? String(orig.printerId) : null)
+            return { ...t, printerName: r?.printer.name ?? null }
+        })
 
         // Atómico: sin repetir la operación, con tope por comanda y una cada 5 s
         const now = new Date()

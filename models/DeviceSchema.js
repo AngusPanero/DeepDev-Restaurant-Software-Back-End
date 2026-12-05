@@ -66,6 +66,9 @@ const DeviceSchema = new mongoose.Schema(
         staffSession: { type: StaffSessionSchema, default: null, select: false },
 
         lastSeenAt: { type: Date, default: null },
+        // Última operación sin internet que subió (numeración propia del equipo: los saltos
+        // delatan operaciones perdidas o datos borrados). Ver modo sin internet.
+        opSeq: { type: Number, default: 0, min: 0, validate: Number.isInteger },
         revokedAt:  { type: Date, default: null },
         createdBy:  { type: String, required: true, immutable: true },
     },

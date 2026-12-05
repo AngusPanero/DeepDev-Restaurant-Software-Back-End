@@ -19,6 +19,14 @@ const PrinterSchema = new mongoose.Schema(
 
         name:    { type: String, required: true, trim: true, minlength: 2, maxlength: 60 },
         station: { type: String, enum: STATIONS, default: "general" },
+        // Plantas que atiende (keys del plano). Vacío = todas las plantas del local.
+        floorKeys: {
+            type: [{ type: String, match: /^[a-z0-9-]{1,24}$/ }],
+            default: [],
+            validate: { validator: (v) => v.length <= 5, message: "Máximo 5 plantas" },
+        },
+        // Principal: si en una planta hay dos de la misma estación, las comandas van a esta
+        primary: { type: Boolean, default: false },
         model:   { type: String, enum: MODELS, default: "TM-m30III" },
 
         keyHash:   { type: String, required: true, select: false }, // hex de SHA-256

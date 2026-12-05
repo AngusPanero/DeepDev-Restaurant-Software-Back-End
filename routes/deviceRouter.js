@@ -27,6 +27,7 @@ const Tenant = require("../models/TenantSchema")
 const Branch = require("../models/BranchSchema")
 const Employee = require("../models/EmployeeSchema")
 const FloorPlan = require("../models/FloorPlanSchema")
+const { recordConflict } = require("../models/DeviceOpSchema")
 const { clientKey } = require("../middleware/rateLimitMiddleware")
 const { verifyPinHash, EMPLOYEE_PIN_REGEX } = require("../utils/signPin")
 
@@ -185,6 +186,13 @@ async function deviceAuth(req, res, next) {
         }
         if (!rememberNonce(`${device._id}:${nonce}`)) return deny(res, 401, "DEVICE_REPLAY")
 
+        // Operación hecha sin internet que sube ahora: hora en que pasó y número correlativo
+        // del equipo. La firma del pedido es de ahora (no se afloja la ventana de la hora).
+        const offline = offlineFrom(req)
+        if (offline === false) return deny(res, 400, "OFFLINE_INVALID")
+        if (offline?.tooOld) return deny(res, 409, "OFFLINE_TOO_OLD")
+        if (offline) req.offline = offline
+
         const [tenant, branch] = await Promise.all([
             Tenant.findById(device.tenantId).select("name status modules").lean(),
             Branch.findOne({ _id: device.branchId, tenantId: device.tenantId }).select("name status physicallyClosed timezone").lean(),
@@ -198,10 +206,59 @@ async function deviceAuth(req, res, next) {
         req.device = device
         req.restaurant = tenant
         req.branch = branch
+        if (req.offline) await trackOfflineSeq(req)
         next()
     } catch (error) {
         console.error("deviceAuth 🔴", error?.message)
         return deny(res, 500, "INTERNAL_ERROR")
+    }
+}
+
+// ─── Operaciones sin internet ────────────────────────────────────────────────
+// X-Offline-At: cuándo pasó (ms). Se acepta solo dentro de las últimas 12 h y
+// hasta 2 min "en el futuro" (relojes desfasados). X-Offline-Seq: número
+// correlativo del equipo. Devuelve null (no es offline), false (mal formado) o
+// { at, seq } / { tooOld: true }.
+const OFFLINE_MAX_AGE_MS = 12 * 60 * 60 * 1000
+const OFFLINE_SKEW_MS = 2 * 60 * 1000
+function offlineFrom(req) {
+    const at = req.get("x-offline-at")
+    const seq = req.get("x-offline-seq")
+    if (at === undefined && seq === undefined) return null
+    if (!/^\d{13}$/.test(String(at)) || !/^\d{1,9}$/.test(String(seq)) || Number(seq) < 1) return false
+    const t = Number(at)
+    if (t > Date.now() + OFFLINE_SKEW_MS || t < Date.now() - OFFLINE_MAX_AGE_MS) return { tooOld: true }
+    return { at: new Date(Math.min(t, Date.now())), seq: Number(seq) }
+}
+
+// Número de operación del equipo: si salta (faltan números) o vuelve a 1 (se borraron
+// los datos del equipo), queda un conflicto para que el encargado lo revise.
+async function trackOfflineSeq(req) {
+    const seq = req.offline.seq
+    try {
+        const prev = await Device.findOneAndUpdate(
+            { _id: req.device._id, $or: [{ opSeq: { $lt: seq } }, { opSeq: null }] },
+            { $set: { opSeq: seq } },
+            { returnDocument: "before" }
+        ).select("opSeq").lean()
+        const last = prev?.opSeq || 0
+        if (prev && last > 0 && seq > last + 1) {
+            const missing = seq - last - 1
+            await recordConflict(req, {
+                kind: "seq_gap", clientOpId: `gap:${req.device._id}:${last}:${seq}`,
+                summary: `Faltan ${missing} ${missing === 1 ? "operación" : "operaciones"} de ${req.device.name} (de la ${last + 1} a la ${seq - 1}): pudieron borrarse antes de subir.`,
+            })
+        }
+        if (!prev && seq === 1) {
+            // Empezó de nuevo desde 1 y el servidor ya tenía números más altos: se borraron sus datos
+            const cur = await Device.findOneAndUpdate({ _id: req.device._id, opSeq: { $gt: 1 } }, { $set: { opSeq: 1 } }, { returnDocument: "before" }).select("opSeq").lean()
+            if (cur) await recordConflict(req, {
+                kind: "seq_gap", clientOpId: `reset:${req.device._id}:${cur.opSeq}`,
+                summary: `${req.device.name} empezó su numeración de nuevo (iba por la ${cur.opSeq}): se borraron los datos del equipo y pudo perderse algo que no había subido.`,
+            })
+        }
+    } catch (error) {
+        console.error("Secuencia sin internet 🔴", error?.message)
     }
 }
 

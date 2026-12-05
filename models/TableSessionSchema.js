@@ -43,6 +43,11 @@ const TableSessionSchema = new mongoose.Schema(
         guests:     { type: Number, required: true, min: 1, max: 50, validate: Number.isInteger },
 
         totalCents: { type: Number, default: 0, min: 0, validate: Number.isInteger },
+        // Sube con cada comanda: el chequeo de pedidos repetidos y el guardado van juntos
+        // (si dos equipos envían a la vez, el segundo ve la comanda del primero)
+        orderRev:   { type: Number, default: 0, min: 0, validate: Number.isInteger },
+        // Id de la apertura que mandó el equipo: si la misma apertura vuelve a llegar (sin internet), es esta misma cuenta
+        openOpId:   { type: String, maxlength: 40, default: null },
         paidCents:  { type: Number, default: 0, min: 0, validate: Number.isInteger },
         tipCents:   { type: Number, default: 0, min: 0, validate: Number.isInteger },
         payments:   { type: [PaymentSchema], default: [] },
