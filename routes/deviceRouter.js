@@ -30,6 +30,23 @@ const FloorPlan = require("../models/FloorPlanSchema")
 const { recordConflict } = require("../models/DeviceOpSchema")
 const { clientKey } = require("../middleware/rateLimitMiddleware")
 const { verifyPinHash, EMPLOYEE_PIN_REGEX } = require("../utils/signPin")
+const { SCHEDULE_ROLES } = require("../models/ScheduleSchema")
+const { TimeEntry } = require("../models/TimeEntrySchema")
+// scheduleRouter usa este archivo: se pide recién al usarlo (si no, se requieren en círculo)
+const schedule = () => require("./scheduleRouter")
+
+// Última acción de cada empleado mientras está fichado: es la prueba de que seguía
+// trabajando si se olvida la salida o la ficha lejos del local. Una escritura por
+// persona por minuto como máximo; solo cuentan acciones (no las consultas automáticas).
+const activityMarks = new Map()
+function markActivity(tenantId, employeeId) {
+    const k = String(employeeId)
+    const now = Date.now()
+    if (now - (activityMarks.get(k) || 0) < 60_000) return
+    if (activityMarks.size > 5000) activityMarks.clear()
+    activityMarks.set(k, now)
+    TimeEntry.updateOne({ tenantId, employeeId, status: "open" }, { $max: { lastActivityAt: new Date(now) } }).catch(() => {})
+}
 
 const esProduccion = process.env.NODE_ENV === "production"
 const OBJECT_ID = /^[a-f0-9]{24}$/i
@@ -164,7 +181,7 @@ async function deviceAuth(req, res, next) {
 
     try {
         const device = await Device.findOne({ credHash: sha256(cred), status: "active" })
-            .select("tenantId branchId name kind lastSeenAt +publicKeyJwk +staffSession").lean()
+            .select("tenantId branchId name kind personal lastSeenAt +publicKeyJwk +staffSession").lean()
         if (!device) {
             // La cookie llegó pero no es de ningún equipo activo (revocado, borrado o de otra base)
             const known = await Device.findOne({ credHash: sha256(cred) }).select("status").lean()
@@ -265,8 +282,9 @@ async function trackOfflineSeq(req) {
 const endStaffSession = (device) =>
     Device.updateOne({ _id: device._id }, { $set: { staffSession: null } })
 
-// Middleware: hay un empleado dentro de este equipo y todavía puede estar
-const requireStaff = (roles) => async (req, res, next) => {
+// Middleware: hay un empleado dentro de este equipo y todavía puede estar.
+// opts.offShiftOk: la ruta se puede usar fuera del turno (ver su horario)
+const requireStaff = (roles, opts = {}) => async (req, res, next) => {
     const s = req.device.staffSession
     if (!s?.employeeId) return deny(res, 401, "STAFF_LOGIN_REQUIRED")
     const now = Date.now()
@@ -287,13 +305,17 @@ const requireStaff = (roles) => async (req, res, next) => {
             return deny(res, 403, "BRANCH_CLOSED")
         }
         if (roles && !roles.includes(emp.role)) return deny(res, 403, "FORBIDDEN")
+        // Fuera de su turno (y sin la entrada fichada) solo ve su horario
+        const access = await schedule().shiftAccess({ tenantId: req.device.tenantId, branchId: req.device.branchId, tz: req.branch.timezone }, emp)
+        if (!access.ok && !opts.offShiftOk) return res.status(403).json({ code: "OFF_SHIFT", next: access.next || null })
+        if (req.method !== "GET") markActivity(req.device.tenantId, emp._id)
 
         // Actividad: solo si la sesión sigue siendo la misma (no pisa un cambio de usuario)
         Device.updateOne(
             { _id: req.device._id, "staffSession.employeeId": s.employeeId },
             { $set: { "staffSession.lastActivityAt": new Date() } }
         ).catch(() => {})
-        req.staff = { id: String(emp._id), name: emp.name, role: emp.role }
+        req.staff = { id: String(emp._id), name: emp.name, role: emp.role, offShift: !access.ok }
         next()
     } catch (error) {
         console.error("requireStaff 🔴", error?.message)
@@ -443,11 +465,37 @@ deviceRouter.get("/device/me", deviceLimiter, deviceAuth, async (req, res) => {
         if (s?.employeeId && Date.now() <= new Date(s.expiresAt).getTime() && Date.now() - new Date(s.lastActivityAt).getTime() <= idleFor(req.device)) {
             const emp = await Employee.findOne({ _id: s.employeeId, tenantId: req.device.tenantId, active: true }).select("name role").lean()
             if (emp && canUseDevice(req.device, emp.role) && (!req.branch.physicallyClosed || ROLES_WHEN_CLOSED.includes(emp.role))) {
-                current = { id: String(emp._id), name: emp.name, role: emp.role, idleMinutes: idleFor(req.device) / 60000 }
+                const access = await schedule().shiftAccess({ tenantId: req.device.tenantId, branchId: req.device.branchId, tz: req.branch.timezone }, emp)
+                current = { id: String(emp._id), name: emp.name, role: emp.role, idleMinutes: idleFor(req.device) / 60000, offShift: !access.ok, nextShift: access.next || null }
             }
         }
+        // Horarios y fichaje: si se ficha en este local y si Caja / Encargado gestionan horarios acá
+        const tenantCfg = await Tenant.findById(req.device.tenantId).select("scheduling tasks cash").lean()
+        const sched = tenantCfg?.scheduling || {}
+        const tasksCfg = tenantCfg?.tasks || {}
+        const cashCfg = tenantCfg?.cash || {}
+        const schedOn = sched.enabled === true
+        const clockOn = schedOn && sched.clock?.enabled === true
+        const clockStaff = clockOn ? await Employee.find({
+            tenantId: req.device.tenantId, active: true, role: { $in: SCHEDULE_ROLES }, branchIds: req.device.branchId,
+        }).select("name role pinLockedUntil").sort({ role: 1, name: 1 }).limit(300).lean() : []
         return res.status(200).json({
-            device: { name: req.device.name, kind: req.device.kind || "sala" },
+            device: { name: req.device.name, kind: req.device.kind || "sala", personal: !!req.device.personal },
+            scheduling: {
+                enabled: schedOn,
+                clock: clockOn,
+                fixedOnly: clockOn && sched.clock?.fixedOnly === true,
+                managersHere: schedOn && sched.managers === "admin_encargado" && (sched.managerBranchIds || []).some((b) => String(b) === String(req.device.branchId)),
+            },
+            // Tareas: si Caja / Encargado pueden crearlas en este local
+            tasks: { managersHere: tasksCfg.managers === "admin_encargado" && (tasksCfg.managerBranchIds || []).some((b) => String(b) === String(req.device.branchId)) },
+            // Caja: si Caja / Encargado hacen el arqueo acá y si quien está tiene clave de balances
+            cash: {
+                managersHere: cashCfg.managers === "admin_encargado" && (cashCfg.managerBranchIds || []).some((b) => String(b) === String(req.device.branchId)),
+                viewer: !!current && (cashCfg.balanceViewerIds || []).some((id) => String(id) === current.id),
+            },
+            // Quiénes pueden fichar en este local (nombre y rol, nada más)
+            clockStaff: clockStaff.map((e) => ({ id: String(e._id), name: e.name, role: e.role, locked: !!(e.pinLockedUntil && new Date(e.pinLockedUntil) > new Date()) })),
             restaurant: { name: req.restaurant.name },
             branch: { name: req.branch.name, timezone: req.branch.timezone, physicallyClosed: req.branch.physicallyClosed === true },
             staff: await staffForDevice(req),
@@ -494,7 +542,9 @@ deviceRouter.post("/device/staff/login", staffLoginLimiter, deviceAuth, async (r
             { _id: req.device._id, status: "active" },
             { $set: { staffSession: { employeeId: slot._id, startedAt: now, lastActivityAt: now, expiresAt: new Date(now.getTime() + STAFF_MAX_MS) } } }
         )
-        return res.status(200).json({ current: { id: String(slot._id), name: slot.name, role: slot.role, idleMinutes: idleFor(req.device) / 60000 } })
+        // Fuera de su turno entra igual, pero solo para ver su horario y fichar
+        const access = await schedule().shiftAccess({ tenantId, branchId, tz: req.branch.timezone }, slot)
+        return res.status(200).json({ current: { id: String(slot._id), name: slot.name, role: slot.role, idleMinutes: idleFor(req.device) / 60000, offShift: !access.ok, nextShift: access.next || null } })
     } catch (error) {
         console.error("Device staff login 🔴", error?.message)
         return deny(res, 500, "INTERNAL_ERROR")

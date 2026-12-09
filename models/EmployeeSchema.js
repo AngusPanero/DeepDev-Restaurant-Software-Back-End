@@ -41,6 +41,22 @@ const EmployeeSchema = new mongoose.Schema(
         pinLockedUntil: { type: Date, default: null },
         pinUpdatedAt:   { type: Date, default: null },
 
+        // ── Clave de balances ────────────────────────────────────────────────
+        // Segunda clave, DISTINTA de la de trabajo: abre los balances de caja en el
+        // equipo. Solo la tienen las personas que el dueño elige. Hash scrypt como el
+        // signPin, con su propio contador de intentos (5 fallos → 15 min).
+        balancePinHash:      { type: String, default: null, select: false },
+        balancePinFailed:    { type: Number, default: 0, min: 0 },
+        balancePinLockedUntil: { type: Date, default: null },
+
+        // Horas semanales por contrato, en minutos (40 h 30 min = 2430). null = sin definir.
+        // Solo informa: al armar horarios muestra si se pasa o le faltan, y el resumen
+        // calcula las horas extra contra esto. Nunca impide cargar un turno.
+        contractMinutesWeek: {
+            type: Number, default: null, min: 0, max: 80 * 60,
+            validate: { validator: (v) => v === null || Number.isInteger(v), message: "Minutos enteros" },
+        },
+
         active:        { type: Boolean, default: true, index: true },
         deactivatedAt: { type: Date, default: null },
         createdBy:     { type: String, required: true, immutable: true }, // uid de quien lo creó
@@ -49,8 +65,8 @@ const EmployeeSchema = new mongoose.Schema(
         timestamps: true,
         versionKey: false,
         // Aunque alguien haga .select("+signPinHash"), nunca sale en un res.json()
-        toJSON:   { transform: (_doc, ret) => { delete ret.signPinHash; return ret; } },
-        toObject: { transform: (_doc, ret) => { delete ret.signPinHash; return ret; } },
+        toJSON:   { transform: (_doc, ret) => { delete ret.signPinHash; delete ret.balancePinHash; return ret; } },
+        toObject: { transform: (_doc, ret) => { delete ret.signPinHash; delete ret.balancePinHash; return ret; } },
     }
 );
 

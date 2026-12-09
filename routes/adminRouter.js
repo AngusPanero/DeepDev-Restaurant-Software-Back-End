@@ -141,8 +141,13 @@ const employeeCreateSchema = z.strictObject({
     branchIds: z.array(objectId).min(1).max(20),
     email: emailField.optional(),
     signPin: pinField,
+    contractMinutesWeek: z.number().int().min(0).max(80 * 60).nullable().optional(),
 }).refine((v) => !ROLES_WITH_ACCOUNT.includes(v.role) || !!v.email, { message: "Este rol necesita mail", path: ["email"] })
-const employeePatchSchema = z.strictObject({ name: line(2, 80).optional(), branchIds: z.array(objectId).min(1).max(20).optional() })
+const employeePatchSchema = z.strictObject({
+    name: line(2, 80).optional(),
+    branchIds: z.array(objectId).min(1).max(20).optional(),
+    contractMinutesWeek: z.number().int().min(0).max(80 * 60).nullable().optional(),
+})
     .refine((v) => Object.keys(v).length > 0, "Sin cambios")
 
 const unique = (list) => [...new Set(list)]
@@ -178,8 +183,8 @@ adminRouter.get("/admin/overview", ...ownerGuards, async (req, res) => {
         const [branches, printers, employees, devices, plans] = await Promise.all([
             Branch.find({ tenantId }).select("name address timezone languages physicallyClosed ordering status duplicateCheck printRouting").sort({ createdAt: 1 }).limit(40).lean(),
             Printer.find({ tenantId }).select("branchId name station floorKeys primary model keyPrefix status lastSeenAt lastJobAt failedJobs").sort({ createdAt: 1 }).limit(200).lean(),
-            Employee.find({ tenantId }).select("name role branchIds active pinLockedUntil pinUpdatedAt").sort({ role: 1, name: 1 }).limit(500).lean(),
-            Device.find({ tenantId, status: { $ne: "revoked" } }).select("branchId name kind status pairingExpiresAt pairedAt lastSeenAt").sort({ createdAt: 1 }).limit(600).lean(),
+            Employee.find({ tenantId }).select("name role branchIds active pinLockedUntil pinUpdatedAt contractMinutesWeek").sort({ role: 1, name: 1 }).limit(500).lean(),
+            Device.find({ tenantId, status: { $ne: "revoked" } }).select("branchId name kind personal status pairingExpiresAt pairedAt lastSeenAt").sort({ createdAt: 1 }).limit(600).lean(),
             FloorPlan.find({ tenantId }).select("branchId floors.key floors.name").limit(40).lean(),
         ])
         const floorsOf = (branchId) => (plans.find((p) => String(p.branchId) === String(branchId))?.floors || []).map((f) => ({ key: f.key, name: f.name }))
@@ -220,9 +225,10 @@ adminRouter.get("/admin/overview", ...ownerGuards, async (req, res) => {
             employees: employees.filter((e) => e.role !== "admin").map((e) => ({
                 id: String(e._id), name: e.name, role: e.role, branchIds: (e.branchIds || []).map(String), active: e.active,
                 pinLocked: !!(e.pinLockedUntil && new Date(e.pinLockedUntil) > new Date()),
+                contractMinutesWeek: e.contractMinutesWeek ?? null,
             })),
             devices: devices.map((d) => ({
-                id: String(d._id), branchId: String(d.branchId), name: d.name, status: d.status, kind: d.kind || "sala",
+                id: String(d._id), branchId: String(d.branchId), name: d.name, status: d.status, kind: d.kind || "sala", personal: !!d.personal,
                 // Un pendiente vencido se muestra como tal: hace falta un código nuevo
                 pairingExpiresAt: d.status === "pending" ? d.pairingExpiresAt : null,
                 pairedAt: d.pairedAt, lastSeenAt: d.lastSeenAt,
@@ -535,6 +541,7 @@ adminRouter.post("/admin/employees", ...ownerGuards, ownerSign("personal"), asyn
         const signPinHash = await hashPin(e.signPin, EMPLOYEE_PIN_REGEX)
         const emp = await Employee.create({
             tenantId, branchIds, name: e.name, role: e.role, firebaseUid: uid, signPinHash, pinUpdatedAt: new Date(), createdBy: req.user.uid,
+            contractMinutesWeek: e.contractMinutesWeek ?? null,
         })
         if (withAccount) sendPasswordResetEmail(e.email, ownerMailLang(req)).catch((err) => console.error("Staff access mail 🔴", err?.code))
         await audit(req, "personal", "ok", `alta ${e.role} ${emp._id}`)
@@ -561,6 +568,7 @@ adminRouter.patch("/admin/employees/:employeeId", ...ownerGuards, validId("emplo
 
         const set = {}
         if (parsed.data.name) set.name = parsed.data.name
+        if (parsed.data.contractMinutesWeek !== undefined) set.contractMinutesWeek = parsed.data.contractMinutesWeek
         if (parsed.data.branchIds) {
             const ids = await ownBranchIds(req, parsed.data.branchIds)
             if (!ids) return res.status(400).json({ code: "INVALID_BRANCHES" })
@@ -632,7 +640,8 @@ adminRouter.post("/admin/employees/:employeeId/sign-pin", ...ownerGuards, validI
 // ═════════════════════════════════════════════════════════════════════════════
 const PAIRING_TTL_MS = 10 * 60 * 1000
 const deviceNameSchema = z.strictObject({ name: line(2, 60) })
-const deviceCreateSchema = z.strictObject({ name: line(2, 60), kind: z.enum(Device.DEVICE_KINDS).default("sala") })
+const deviceCreateSchema = z.strictObject({ name: line(2, 60), kind: z.enum(Device.DEVICE_KINDS).default("sala"), personal: z.boolean().default(false) })
+const devicePersonalSchema = z.strictObject({ personal: z.boolean() })
 const deviceKindSchema = z.strictObject({ kind: z.enum(Device.DEVICE_KINDS) })
 
 // Código de 6 dígitos con crypto (nunca Math.random). Se guarda solo su HMAC;
@@ -667,7 +676,7 @@ adminRouter.post("/admin/branches/:branchId/devices", ...ownerGuards, validId("b
         const count = await Device.countDocuments({ tenantId, branchId: branch._id, status: { $ne: "revoked" } })
         if (count >= DEVICES_PER_BRANCH) return res.status(409).json({ code: "DEVICE_LIMIT", max: DEVICES_PER_BRANCH })
 
-        const device = await Device.create({ tenantId, branchId: branch._id, name: parsed.data.name, kind: parsed.data.kind, createdBy: req.user.uid })
+        const device = await Device.create({ tenantId, branchId: branch._id, name: parsed.data.name, kind: parsed.data.kind, personal: parsed.data.personal, createdBy: req.user.uid })
         const issued = await issuePairingCode({ _id: device._id, tenantId, status: "pending" })
         await audit(req, "equipos", "ok", `nuevo equipo ${device._id}`)
         res.set("Cache-Control", "no-store")
@@ -722,6 +731,22 @@ adminRouter.post("/admin/devices/:deviceId/kind", ...ownerGuards, validId("devic
         return res.status(200).json({ ok: true })
     } catch (error) {
         console.error("Admin device kind 🔴", error?.message)
+        return res.status(500).json({ code: "INTERNAL_ERROR" })
+    }
+})
+
+// Equipo del local o celular personal: decide si se puede fichar en él cuando el dueño
+// activa "fichar solo en equipos del local". Con clave y auditado.
+adminRouter.post("/admin/devices/:deviceId/personal", ...ownerGuards, validId("deviceId"), ownerSign("equipos"), async (req, res) => {
+    const parsed = devicePersonalSchema.safeParse(req.body)
+    if (!parsed.success) return badRequest(res, parsed.error)
+    try {
+        const r = await Device.updateOne({ _id: req.params.deviceId, tenantId: req.tenant.tenantId, status: { $ne: "revoked" } }, { $set: { personal: parsed.data.personal } })
+        if (!r.matchedCount) return res.status(404).json({ code: "NOT_FOUND" })
+        await audit(req, "equipos", "ok", `equipo ${req.params.deviceId} ahora es ${parsed.data.personal ? "personal de un empleado" : "del local"}`)
+        return res.status(200).json({ ok: true })
+    } catch (error) {
+        console.error("Admin device personal 🔴", error?.message)
         return res.status(500).json({ code: "INTERNAL_ERROR" })
     }
 })

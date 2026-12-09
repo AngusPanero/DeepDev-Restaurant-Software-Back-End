@@ -80,6 +80,90 @@ const LoyaltySchema = new mongoose.Schema(
     { _id: false }
 );
 
+// ─── Horarios y fichaje del personal ──────────────────────────────────────────
+// Lo configura SOLO el dueño (scheduleRouter, con su clave de firma). El
+// encargado puede gestionar horarios si el dueño lo habilita para su local,
+// pero nunca toca esta configuración (fichaje, radio, horas extra).
+const SchedulingSchema = new mongoose.Schema(
+    {
+        enabled:  { type: Boolean, default: false },
+        // admin = solo el dueño · admin_encargado = también Caja / Encargado de los locales elegidos
+        managers: { type: String, enum: ["admin", "admin_encargado"], default: "admin" },
+        managerBranchIds: {
+            type: [{ type: mongoose.Schema.Types.ObjectId, ref: "Branch" }],
+            default: [],
+            validate: { validator: (v) => v.length <= MAX_BRANCHES, message: "Demasiados locales" },
+        },
+        // Fuera de su turno, Caja / Sala / Cocina / Barra solo ven su horario y fichan
+        // (salvo que tengan la entrada fichada). Pueden entrar earlyMin antes del turno.
+        offShiftLock: { type: Boolean, default: true },
+        earlyMin:     { ...intIn(0, 120), default: 30 },
+        clock: {
+            enabled:       { type: Boolean, default: false },
+            fixedOnly:     { type: Boolean, default: false },     // fichar solo en equipos del local (no en celulares personales)
+            radiusM:       { ...intIn(30, 1000), default: 100 },  // distancia máxima al local
+            maxAccuracyM:  { ...intIn(10, 500), default: 100 },   // precisión mínima exigida a la ubicación
+            graceMin:      { ...intIn(0, 60), default: 5 },       // minutos de tolerancia para llegar tarde
+        },
+        // Faltantes y horas extra a pagar: solo los ve el dueño, y solo si lo activa
+        overtime: { enabled: { type: Boolean, default: false } },
+        updatedAt: { type: Date, default: null },
+    },
+    { _id: false }
+)
+
+// ─── Arqueo de caja ───────────────────────────────────────────────────────────
+// Lo configura SOLO el dueño (cashRouter, con su clave de firma).
+const CashOpeningSchema = new mongoose.Schema(
+    {
+        branchId:   { type: mongoose.Schema.Types.ObjectId, ref: "Branch", required: true },
+        // counted = quien abre cuenta el efectivo · fixed = siempre arranca con un monto fijo
+        mode:       { type: String, enum: ["counted", "fixed"], default: "counted" },
+        fixedCents: { type: Number, min: 0, max: 100_000_000, default: 0, validate: Number.isInteger },
+    },
+    { _id: false }
+)
+const CashSettingsSchema = new mongoose.Schema(
+    {
+        managers: { type: String, enum: ["admin", "admin_encargado"], default: "admin" },
+        managerBranchIds: {
+            type: [{ type: mongoose.Schema.Types.ObjectId, ref: "Branch" }], default: [],
+            validate: { validator: (v) => v.length <= MAX_BRANCHES, message: "Demasiados locales" },
+        },
+        openings: { type: [CashOpeningSchema], default: [], validate: { validator: (v) => v.length <= MAX_BRANCHES, message: "Demasiados locales" } },
+        // Diferencia de cierre a partir de la cual se pide explicación y se avisa al dueño
+        diffAlertCents: { type: Number, min: 0, max: 10_000_000, default: 500, validate: Number.isInteger },
+        // Retiros desde este monto necesitan una segunda firma (0 = nunca)
+        twoSigCents:    { type: Number, min: 0, max: 100_000_000, default: 20000, validate: Number.isInteger },
+        // Mail para los avisos (diferencias, retiros grandes, caja abierta de un día para otro)
+        alertEmail:     { type: String, trim: true, lowercase: true, maxlength: 254, default: null, match: /^[^\s@]+@[^\s@]+\.[^\s@]+$/ },
+        // Quiénes ven balances desde el equipo (cada uno con su clave de balances, distinta de la de trabajo)
+        balanceViewerIds: {
+            type: [{ type: mongoose.Schema.Types.ObjectId, ref: "Employee" }], default: [],
+            validate: { validator: (v) => v.length <= 50, message: "Demasiadas personas" },
+        },
+        // No se cierra la caja que recibe el efectivo de sala con mesas abiertas
+        blockOpenTables: { type: Boolean, default: true },
+        updatedAt: { type: Date, default: null },
+    },
+    { _id: false }
+)
+
+// ─── Tareas del personal ──────────────────────────────────────────────────────
+// Las crea el dueño; si lo habilita, también Caja / Encargado de los locales elegidos.
+const TasksSettingsSchema = new mongoose.Schema(
+    {
+        managers: { type: String, enum: ["admin", "admin_encargado"], default: "admin" },
+        managerBranchIds: {
+            type: [{ type: mongoose.Schema.Types.ObjectId, ref: "Branch" }],
+            default: [],
+            validate: { validator: (v) => v.length <= MAX_BRANCHES, message: "Demasiados locales" },
+        },
+        updatedAt: { type: Date, default: null },
+    },
+    { _id: false }
+)
+
 const TenantSchema = new mongoose.Schema(
     {
         // Siempre "main": con el índice único no puede existir un segundo restaurante
@@ -119,6 +203,13 @@ const TenantSchema = new mongoose.Schema(
         loyalty: { type: LoyaltySchema, default: () => ({}) },
         // Candado de los procesos programados de fidelización (varias instancias de Render)
         loyaltyJobLock: { until: { type: Date, default: null }, id: { type: String, default: null } },
+
+        // Horarios y fichaje: lo edita el dueño (scheduleRouter), nunca el alta del superadmin
+        scheduling: { type: SchedulingSchema, default: () => ({}) },
+        // Tareas: quién las crea (taskRouter, con la clave del dueño)
+        tasks: { type: TasksSettingsSchema, default: () => ({}) },
+        // Arqueo de caja: quién lo hace, apertura, avisos, quién ve balances (cashRouter)
+        cash: { type: CashSettingsSchema, default: () => ({}) },
 
         createdBy: { type: String, required: true, immutable: true }, // uid del superadmin
     },

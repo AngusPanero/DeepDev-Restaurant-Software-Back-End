@@ -489,6 +489,33 @@ async function sendSuperadminLoginAlert(email, { ip, userAgent, country } = {}) 
 }
 
 /* ═════════════════════════════════════════════════════════════════════════════
+   AVISOS DE CAJA (los usa cashRouter): diferencia de cierre, retiro grande, caja
+   abierta de un día para otro. Le llegan al mail que el dueño cargó en Caja.
+   Todo lo que cargó el personal (nombres, notas) va escapado.
+   ═════════════════════════════════════════════════════════════════════════════ */
+async function sendCashAlert(email, { heading, rows = [], note = "", restaurant = "" } = {}) {
+    if (!email) return { sent: false }
+    const safeRows = rows.map(([k, v]) => [oneLine(k, 60), oneLine(v, 200)])
+    const body = `
+    <tr><td class="dd-pad dd-h1" style="padding:40px 44px 8px;">
+      ${label("01", "Caja")}
+      ${title(oneLine(heading, 120))}
+    </td></tr>
+    <tr><td class="dd-pad" style="padding:24px 44px 8px;">
+      ${safeRows.map(([k, v]) => paragraph(`<span style="color:${C.faint};">${escapeHtml(k)}:</span> ${escapeHtml(v)}`)).join("")}
+    </td></tr>
+    ${note ? `<tr><td class="dd-pad" style="padding:8px 44px 32px;">${paragraph(escapeHtml(oneLine(note, 400)), C.muted)}</td></tr>` : ""}`
+    const subject = `${oneLine(heading, 100)}${restaurant ? ` — ${oneLine(restaurant, 60)}` : ""}`
+    const text = [oneLine(heading, 120), "", ...safeRows.map(([k, v]) => `${k}: ${v}`), ...(note ? ["", oneLine(note, 400)] : [])].join("\n")
+    await transporter.sendMail({
+        from: FROM(), to: email, subject,
+        html: layout({ lang: "es", docTitle: subject, preheader: "Aviso de caja", body, footNote: escapeHtml("Aviso automático de caja. Lo podés cambiar en el panel, en Caja.") }),
+        text,
+    })
+    return { sent: true }
+}
+
+/* ═════════════════════════════════════════════════════════════════════════════
    CONFIRMACIÓN DE PAGO (la usa stripeRouter cuando Stripe confirma un QR)
    Le llega al cliente que pagó. El email sale de Stripe Checkout (lo carga el
    cliente al pagar) y NO se guarda en la base: se usa solo para este envío.
@@ -996,6 +1023,7 @@ module.exports = contactRouter
 module.exports.sendVerificationEmail = sendVerificationEmail
 module.exports.sendPasswordResetEmail = sendPasswordResetEmail
 module.exports.sendSuperadminLoginAlert = sendSuperadminLoginAlert
+module.exports.sendCashAlert = sendCashAlert
 module.exports.sendPaymentReceipt = sendPaymentReceipt
 module.exports.sendClubCoupon = sendClubCoupon
 module.exports.checkMail = checkMail

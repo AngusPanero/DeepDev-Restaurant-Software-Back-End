@@ -50,6 +50,9 @@ const DeviceSchema = new mongoose.Schema(
         // sala = tablets y móviles de camareros · caja = pantalla principal del local
         // (dashboard de caja: plano + cuenta). En caja solo entran Caja y el dueño.
         kind:     { type: String, enum: DEVICE_KINDS, default: "sala" },
+        // false = equipo del local (tablet fija, caja) · true = celular personal de un empleado.
+        // Si el dueño activa "fichar solo en equipos del local", en los personales no se ficha.
+        personal: { type: Boolean, default: false },
 
         status: { type: String, enum: ["pending", "active", "revoked"], default: "pending", index: true },
 
