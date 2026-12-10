@@ -38,6 +38,10 @@ const RECENT_MS = 2 * 60 * 60 * 1000
 const needsCocina = (req, res, next) =>
     (req.restaurant.modules || []).includes("cocina") ? next() : res.status(403).json({ code: "MODULE_REQUIRED", module: "cocina" })
 const { kitchenUpcoming } = require("./reservationRouter")
+// Si la instalación tiene pedidos online, sus comandas aceptadas también salen en esta pantalla
+const onlineSessions = (sc) => {
+    try { return require("./onlineRouter").kitchenSessions(sc) } catch { return Promise.resolve([]) }
+}
 // Platos de una estación. Los cargados antes de que existiera "estación" no la tienen: son de cocina
 const stationFilter = (station) => (station === "cocina"
     ? { $or: [{ station: "cocina" }, { station: { $exists: false } }, { station: null }] }
@@ -63,7 +67,9 @@ function stationFor(req, asked) {
 
 // ─── Armado de tickets ────────────────────────────────────────────────────────
 async function buildBoard(req, station) {
-    const sessions = await TableSession.find({ ...scope(req), status: "open" }).select("_id tableKey tableLabel guests").limit(300).lean()
+    const tables = await TableSession.find({ ...scope(req), status: "open" }).select("_id tableKey tableLabel guests").limit(300).lean()
+    // Pedidos online aceptados: entran como una "mesa" más (Retiro #A3F7 / Envío #A3F7)
+    const sessions = [...tables, ...(await onlineSessions(scope(req)))]
     if (!sessions.length) return { tickets: [], recent: [], byKey: new Map() }
     const bySession = new Map(sessions.map((s) => [String(s._id), s]))
     const orders = await Order.find({ ...scope(req), sessionId: { $in: sessions.map((s) => s._id) } }).sort({ createdAt: 1 }).limit(800).lean()

@@ -1029,3 +1029,6 @@ module.exports.sendClubCoupon = sendClubCoupon
 module.exports.checkMail = checkMail
 module.exports.isFirebaseLimit = isFirebaseLimit
 module.exports.pickLanguage = pickLanguage
+// Piezas del diseño y el envío, para los mails de otros módulos (contactRouterOnline).
+// Solo funciones y constantes: nunca credenciales.
+module.exports.mailKit = { transporter, FROM, EMAIL_FROM, layout, escapeHtml, label, title, paragraph, lineButton, rule, C, SANS, DISPLAY, oneLine, singleLine, EMAIL_RE, LOCALES }

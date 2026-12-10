@@ -55,6 +55,9 @@ const syncRouter = require("./routes/syncRouter")
 const scheduleRouter = require("./routes/scheduleRouter")
 const taskRouter = require("./routes/taskRouter")
 const cashRouter = require("./routes/cashRouter")
+// Pedidos online (archivos propios: sin el módulo "pedidos_online" responden 404)
+const onlineRouter = require("./routes/onlineRouter")
+const stripeRouterOnline = require("./routes/stripeRouterOnline")
 const loyaltyJobs = require("./jobs/loyaltyJobs")
 const { statusRoute, maintenanceGuard } = require("./middleware/maintenance")
 
@@ -108,6 +111,7 @@ app.use(cors({
 // ACÁ, antes de express.json(): la firma se verifica sobre el body crudo (express.raw).
 // Antes del modo mantenimiento también: Stripe tiene que poder avisar pagos siempre.
 app.post("/stripe/webhook", ...stripeRouter.webhook)
+app.post("/stripe/webhook-online", ...stripeRouterOnline.webhook) // pedidos online: endpoint y secret propios
 
 // Express 5 ya trae el parser de JSON: body-parser no hace falta.
 // En /device se guarda además el body crudo: la firma del equipo se verifica
@@ -139,6 +143,8 @@ app.use(syncRouter)
 app.use(scheduleRouter)
 app.use(taskRouter)
 app.use(cashRouter)
+app.use(onlineRouter)
+app.use(stripeRouterOnline)
 
 app.use((req, res) => {
     res.status(404).json({ code: "NOT_FOUND" })

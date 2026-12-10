@@ -6,6 +6,9 @@
 // da 404. Lo que toca plata (alta de plato, precio, extras con precio, borrar,
 // menús) lleva la clave de firma del dueño; nombres, alérgenos, orden y fotos
 // no, para que cargar la carta no sea una tortura.
+// Fotos: hasta 5 por plato, con portada y foto por variante. Subida firmada a
+// Cloudinary (preset product-images); al quitar una foto o borrar el plato,
+// también se borra de Cloudinary.
 // Precios en la unidad mínima de la moneda (enteros). El total de cada pedido
 // lo calcula el back desde la base, nunca desde lo que mande un front.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -15,7 +18,7 @@ const { rateLimit } = require("express-rate-limit")
 const menuRouter = express.Router()
 
 const Branch = require("../models/BranchSchema")
-const { MenuCategory, MenuItem, LANGUAGES, ALLERGENS, COURSES, STATIONS, LIMITS } = require("../models/MenuItemSchema")
+const { MenuCategory, MenuItem, LANGUAGES, ALLERGENS, COURSES, STATIONS, LIMITS, IMAGE_KEY } = require("../models/MenuItemSchema")
 const MenuSet = require("../models/MenuSetSchema")
 const { serverCurrency } = require("../models/TenantSchema")
 const { audit } = require("../middleware/requireSignature")
@@ -27,6 +30,7 @@ const SET_LIMITS = MenuSet.LIMITS
 const KEY = /^[a-z0-9-]{1,24}$/
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/
 const IMAGE_SECTION = "menu"
+const MAX_IMAGES = LIMITS.images
 
 // ─── Esquemas ─────────────────────────────────────────────────────────────────
 const text = (max) => z.string().trim().max(max).refine((v) => !/[\u0000-\u001F\u007F]/.test(v), "Caracteres inválidos")
@@ -151,12 +155,22 @@ const imageLimiter = rateLimit({
     message: { code: "TOO_MANY_REQUESTS" },
 })
 
+// Fotos del plato. Los platos viejos tienen una sola foto en "image" y todavía no
+// tienen galería: se muestran igual y pasan a la galería la primera vez que se tocan.
+const keyOfImage = (img) => img.key || cloudinary.keyOf(img.publicId)
+const galleryOf = (i) => (i.images?.length ? i.images : i.image?.publicId ? [{ ...i.image, key: keyOfImage(i.image) }] : [])
+const coverKeyOf = (i) => (i.image?.publicId ? keyOfImage(i.image) : null)
+const imagesOut = (i) => galleryOf(i).map((g) => ({
+    key: keyOfImage(g), url: cloudinary.imageUrl(g), thumbUrl: cloudinary.imageUrl(g, "c_fill,w_160,h_120,f_auto,q_auto"),
+}))
+
 const itemOut = (i) => ({
     id: String(i._id), categoryId: String(i.categoryId), names: i.names || {}, descriptions: i.descriptions || {},
     priceCents: i.priceCents, course: i.course, station: i.station, allergens: i.allergens || [],
     diet: { vegetarian: !!i.diet?.vegetarian, vegan: !!i.diet?.vegan, glutenFree: !!i.diet?.glutenFree },
     modifierGroups: i.modifierGroups || [], branchIds: (i.branchIds || []).map(String),
     active: i.active, position: i.position, imageUrl: cloudinary.imageUrl(i.image), hasImage: !!i.image,
+    images: imagesOut(i), coverKey: coverKeyOf(i),
 })
 const setOut = (s) => ({
     id: String(s._id), names: s.names || {}, descriptions: s.descriptions || {}, priceCents: s.priceCents,
@@ -188,7 +202,7 @@ menuRouter.get("/admin/menu", ...ownerGuards, async (req, res) => {
             languages: languages.length ? languages : ["es"],
             allergens: ALLERGENS, courses: COURSES, stations: STATIONS,
             limits: { ...LIMITS, sets: SET_LIMITS.sets, steps: SET_LIMITS.steps, itemsPerStep: SET_LIMITS.itemsPerStep },
-            images: { enabled: cloudinary.enabled(), maxBytes: cloudinary.MAX_BYTES, formats: cloudinary.FORMATS },
+            images: { enabled: cloudinary.enabled(), maxBytes: cloudinary.MAX_BYTES, formats: cloudinary.FORMATS, max: MAX_IMAGES },
             categories: categories.map((c) => ({ id: String(c._id), names: c.names || {}, active: c.active, position: c.position })),
             items: items.map(itemOut),
             sets: sets.map(setOut),
@@ -305,9 +319,24 @@ menuRouter.patch("/admin/menu/items/:itemId", ...ownerGuards, validId("itemId"),
         }
         if (d.allergens) set.allergens = unique(d.allergens)
 
-        const before = await MenuItem.findOneAndUpdate({ _id: req.params.itemId, tenantId }, { $set: set }, { runValidators: true })
+        // Las fotos de las variantes no viajan en este pedido (se eligen aparte, sin clave):
+        // se conservan las que ya tenía cada opción que sigue existiendo.
+        const filter = { _id: req.params.itemId, tenantId }
+        if (d.modifierGroups) {
+            const cur = await MenuItem.findOne(filter).select("modifierGroups images image updatedAt").lean()
+            if (!cur) return res.status(404).json({ code: "NOT_FOUND" })
+            const keys = new Set(galleryOf(cur).map(keyOfImage))
+            const prev = new Map()
+            for (const g of cur.modifierGroups || []) for (const o of g.options || []) if (o.imageKey) prev.set(`${g.key}/${o.key}`, o.imageKey)
+            set.modifierGroups = d.modifierGroups.map((g) => ({
+                ...g, options: g.options.map((o) => { const k = prev.get(`${g.key}/${o.key}`); return { ...o, imageKey: k && keys.has(k) ? k : null } }),
+            }))
+            filter.updatedAt = cur.updatedAt // si alguien lo cambió en el medio, no se pisa
+        }
+
+        const before = await MenuItem.findOneAndUpdate(filter, { $set: set }, { runValidators: true })
             .select("priceCents").lean()
-        if (!before) return res.status(404).json({ code: "NOT_FOUND" })
+        if (!before) return res.status(d.modifierGroups ? 409 : 404).json({ code: d.modifierGroups ? "ITEM_CHANGED" : "NOT_FOUND" })
         if (touchesPrice(d)) {
             const what = d.priceCents !== undefined ? `precio ${before.priceCents} → ${d.priceCents}` : "extras con precio"
             await audit(req, "carta", "ok", `plato ${req.params.itemId}: ${what}`)
@@ -354,10 +383,12 @@ menuRouter.post("/admin/menu/items/:itemId/delete", ...ownerGuards, validId("ite
         const tenantId = req.tenant.tenantId
         const inSets = await MenuSet.countDocuments({ tenantId, "steps.itemIds": req.params.itemId })
         if (inSets) return res.status(409).json({ code: "ITEM_IN_SET", sets: inSets })
-        const item = await MenuItem.findOneAndDelete({ _id: req.params.itemId, tenantId }).select("image").lean()
+        const item = await MenuItem.findOneAndDelete({ _id: req.params.itemId, tenantId }).select("image images").lean()
         if (!item) return res.status(404).json({ code: "NOT_FOUND" })
-        if (item.image?.publicId) cloudinary.destroy(item.image.publicId).catch((e) => console.error("Cloudinary destroy 🔴", e?.message))
-        await audit(req, "carta", "ok", `plato borrado ${req.params.itemId}`)
+        // Con el plato se van todas sus fotos de Cloudinary (galería y portada)
+        const ids = [...galleryOf(item).map((g) => g.publicId), item.image?.publicId]
+        cloudinary.destroyMany(ids, "Cloudinary destroy (plato borrado)")
+        await audit(req, "carta", "ok", `plato borrado ${req.params.itemId} · ${new Set(ids.filter(Boolean)).size} fotos`)
         return res.status(200).json({ ok: true })
     } catch (error) {
         return fail(res, "Menu delete item", error)
@@ -365,23 +396,61 @@ menuRouter.post("/admin/menu/items/:itemId/delete", ...ownerGuards, validId("ite
 })
 
 // ═════════════════════════════════════════════════════════════════════════════
-//  Fotos de los platos (Cloudinary firmado)
+//  Fotos de los platos (Cloudinary firmado, preset product-images)
 // ═════════════════════════════════════════════════════════════════════════════
-menuRouter.post("/admin/menu/image-signature", ...ownerGuards, imageLimiter, (req, res) => {
-    if (!cloudinary.enabled()) return res.status(503).json({ code: "IMAGES_DISABLED" })
-    res.set("Cache-Control", "no-store")
-    return res.status(200).json(cloudinary.uploadSignature(req.tenant.tenantId, IMAGE_SECTION))
+// 1) el back firma la subida PARA UN PLATO (solo si le queda lugar)
+// 2) el navegador sube directo a Cloudinary (carpeta, nombre, formatos y preset
+//    van firmados: no se pueden cambiar)
+// 3) el back consulta la foto a Cloudinary (carpeta, formato, peso ≤ 4 MB,
+//    medidas) y recién ahí la suma al plato, con el tope de 5 atómico
+// Fotos sin clave de firma: no tocan plata, igual que nombres y alérgenos.
+const imageKeyParam = (req, res, next) => (IMAGE_KEY.test(req.params.imageKey || "") ? next() : res.status(404).json({ code: "NOT_FOUND" }))
+const imagesOn = (req, res, next) => (cloudinary.enabled() ? next() : res.status(503).json({ code: "IMAGES_DISABLED" }))
+
+// Platos viejos con una sola foto: la pasan a la galería (una vez, sin pisar nada)
+async function ensureGallery(tenantId, itemId) {
+    const it = await MenuItem.findOne({ _id: itemId, tenantId }).select("image images").lean()
+    if (!it) return null
+    if (it.images?.length || !it.image?.publicId) return it
+    const img = { ...it.image, key: keyOfImage(it.image) }
+    await MenuItem.updateOne(
+        { _id: itemId, tenantId, "image.publicId": img.publicId, $or: [{ images: { $exists: false } }, { images: { $size: 0 } }] },
+        { $set: { images: [img], image: img } }
+    )
+    return MenuItem.findOne({ _id: itemId, tenantId }).select("image images").lean()
+}
+
+// Una foto subida que al final no quedó en ningún plato se borra (no queda basura pagando espacio)
+async function dropOrphan(tenantId, publicId) {
+    const used = await MenuItem.countDocuments({ tenantId, $or: [{ "images.publicId": publicId }, { "image.publicId": publicId }] })
+    if (!used) await cloudinary.destroy(publicId).catch((e) => console.error("Cloudinary destroy (huérfana) 🔴", e?.message))
+}
+
+const galleryReply = async (res, tenantId, itemId, status = 200, extra = {}) => {
+    const it = await MenuItem.findOne({ _id: itemId, tenantId }).select("image images").lean()
+    return res.status(status).json({ images: it ? imagesOut(it) : [], coverKey: it ? coverKeyOf(it) : null, ...extra })
+}
+
+// 1) Firma para subir UNA foto a este plato
+menuRouter.post("/admin/menu/items/:itemId/image-signature", ...ownerGuards, imageLimiter, validId("itemId"), imagesOn, async (req, res) => {
+    try {
+        const it = await ensureGallery(req.tenant.tenantId, req.params.itemId)
+        if (!it) return res.status(404).json({ code: "NOT_FOUND" })
+        if (galleryOf(it).length >= MAX_IMAGES) return res.status(409).json({ code: "IMAGE_LIMIT", max: MAX_IMAGES })
+        res.set("Cache-Control", "no-store")
+        return res.status(200).json(cloudinary.uploadSignature(req.tenant.tenantId, IMAGE_SECTION))
+    } catch (error) {
+        return fail(res, "Menu image signature", error)
+    }
 })
 
-menuRouter.post("/admin/menu/items/:itemId/image", ...ownerGuards, validId("itemId"), async (req, res) => {
-    if (!cloudinary.enabled()) return res.status(503).json({ code: "IMAGES_DISABLED" })
+// 3) Sumar la foto ya subida
+menuRouter.post("/admin/menu/items/:itemId/images", ...ownerGuards, imageLimiter, validId("itemId"), imagesOn, async (req, res) => {
     const parsed = z.strictObject({ publicId: z.string().max(200) }).safeParse(req.body)
     if (!parsed.success) return badRequest(res, parsed.error)
     const tenantId = req.tenant.tenantId
+    const itemId = req.params.itemId
     try {
-        const exists = await MenuItem.findOne({ _id: req.params.itemId, tenantId }).select("_id").lean()
-        if (!exists) return res.status(404).json({ code: "NOT_FOUND" })
-
         let checked
         try {
             checked = await cloudinary.verifyUpload(tenantId, IMAGE_SECTION, parsed.data.publicId)
@@ -389,32 +458,113 @@ menuRouter.post("/admin/menu/items/:itemId/image", ...ownerGuards, validId("item
             console.error("Cloudinary inspect 🔴", error?.message)
             return res.status(502).json({ code: "IMAGE_SERVICE_ERROR" })
         }
-        if (checked.error) return res.status(400).json({ code: checked.error })
+        if (checked.error) return res.status(400).json({ code: checked.error }) // si no cumplía, verifyUpload ya la borró
+        const img = checked.image
 
-        // La misma imagen no puede quedar en dos platos
-        const taken = await MenuItem.countDocuments({ tenantId, "image.publicId": checked.image.publicId, _id: { $ne: req.params.itemId } })
+        // La misma foto no puede estar en dos platos (ni dos veces en este)
+        const taken = await MenuItem.countDocuments({ tenantId, $or: [{ "images.publicId": img.publicId }, { "image.publicId": img.publicId }] })
         if (taken) return res.status(409).json({ code: "IMAGE_IN_USE" })
 
-        const before = await MenuItem.findOneAndUpdate({ _id: req.params.itemId, tenantId }, { $set: { image: checked.image, updatedBy: req.user.uid } })
-            .select("image").lean()
-        if (before?.image?.publicId && before.image.publicId !== checked.image.publicId) {
-            cloudinary.destroy(before.image.publicId).catch((e) => console.error("Cloudinary destroy 🔴", e?.message))
+        const it = await ensureGallery(tenantId, itemId)
+        if (!it) { await dropOrphan(tenantId, img.publicId); return res.status(404).json({ code: "NOT_FOUND" }) }
+
+        // Tope atómico: solo entra si todavía no hay 5 (dos subidas a la vez no pasan de 5)
+        const r = await MenuItem.updateOne(
+            { _id: itemId, tenantId, [`images.${MAX_IMAGES - 1}`]: { $exists: false }, "images.key": { $ne: img.key } },
+            { $push: { images: img }, $set: { updatedBy: req.user.uid } },
+            { runValidators: true }
+        )
+        if (!r.modifiedCount) {
+            await dropOrphan(tenantId, img.publicId)
+            return res.status(409).json({ code: "IMAGE_LIMIT", max: MAX_IMAGES })
         }
-        return res.status(200).json({ imageUrl: cloudinary.imageUrl(checked.image) })
+        // Si el plato no tenía portada, esta pasa a serlo
+        await MenuItem.updateOne({ _id: itemId, tenantId, image: null }, { $set: { image: img } })
+        return galleryReply(res, tenantId, itemId, 201)
     } catch (error) {
-        return fail(res, "Menu set image", error)
+        return fail(res, "Menu add image", error)
     }
 })
 
-menuRouter.post("/admin/menu/items/:itemId/image/delete", ...ownerGuards, validId("itemId"), async (req, res) => {
+// Elegir la portada (la que se ve en la carta y en la sala)
+menuRouter.post("/admin/menu/items/:itemId/images/:imageKey/cover", ...ownerGuards, validId("itemId"), imageKeyParam, async (req, res) => {
+    const tenantId = req.tenant.tenantId
     try {
-        const before = await MenuItem.findOneAndUpdate({ _id: req.params.itemId, tenantId: req.tenant.tenantId }, { $set: { image: null, updatedBy: req.user.uid } })
-            .select("image").lean()
+        const it = await ensureGallery(tenantId, req.params.itemId)
+        if (!it) return res.status(404).json({ code: "NOT_FOUND" })
+        const img = galleryOf(it).find((g) => keyOfImage(g) === req.params.imageKey)
+        if (!img) return res.status(404).json({ code: "NOT_FOUND" })
+        // Solo si la foto sigue en el plato en ese momento
+        const r = await MenuItem.updateOne({ _id: req.params.itemId, tenantId, "images.key": img.key }, { $set: { image: img, updatedBy: req.user.uid } })
+        if (!r.matchedCount) return res.status(404).json({ code: "NOT_FOUND" })
+        return galleryReply(res, tenantId, req.params.itemId)
+    } catch (error) {
+        return fail(res, "Menu cover image", error)
+    }
+})
+
+// Quitar una foto: sale del plato, de las variantes que la usaban, y de Cloudinary
+menuRouter.post("/admin/menu/items/:itemId/images/:imageKey/delete", ...ownerGuards, validId("itemId"), imageKeyParam, async (req, res) => {
+    const tenantId = req.tenant.tenantId
+    const itemId = req.params.itemId
+    const key = req.params.imageKey
+    try {
+        if (!(await ensureGallery(tenantId, itemId))) return res.status(404).json({ code: "NOT_FOUND" })
+        const before = await MenuItem.findOneAndUpdate(
+            { _id: itemId, tenantId, "images.key": key },
+            { $pull: { images: { key } }, $set: { updatedBy: req.user.uid } }
+        ).select("images image").lean()
         if (!before) return res.status(404).json({ code: "NOT_FOUND" })
-        if (before.image?.publicId) cloudinary.destroy(before.image.publicId).catch((e) => console.error("Cloudinary destroy 🔴", e?.message))
-        return res.status(200).json({ ok: true })
+        const removed = before.images.find((g) => g.key === key)
+
+        // Si era la portada, pasa a serlo la primera que queda (o ninguna)
+        if (before.image?.publicId === removed.publicId) {
+            const now = await MenuItem.findOne({ _id: itemId, tenantId }).select("images").lean()
+            await MenuItem.updateOne({ _id: itemId, tenantId, "image.publicId": removed.publicId }, { $set: { image: now?.images?.[0] || null } })
+        }
+        // Las variantes que la usaban quedan sin foto
+        await MenuItem.updateOne(
+            { _id: itemId, tenantId },
+            { $set: { "modifierGroups.$[].options.$[o].imageKey": null } },
+            { arrayFilters: [{ "o.imageKey": key }] }
+        )
+        // Y se borra de Cloudinary. Si Cloudinary falla, la foto ya no está en el plato; queda en el log para borrarla a mano.
+        let cleanup = "ok"
+        try { await cloudinary.destroy(removed.publicId) } catch (e) { cleanup = "pending"; console.error("Cloudinary destroy 🔴", removed.publicId, e?.message) }
+        await audit(req, "carta", "ok", `foto quitada del plato ${itemId}${cleanup === "ok" ? "" : " (Cloudinary pendiente)"}`)
+        return galleryReply(res, tenantId, itemId, 200, { cleanup })
     } catch (error) {
         return fail(res, "Menu delete image", error)
+    }
+})
+
+// Foto de una variante (una opción de un grupo): una de las fotos del plato, o ninguna
+const variantImageSchema = z.strictObject({
+    groupKey: z.string().regex(KEY),
+    optionKey: z.string().regex(KEY),
+    imageKey: z.string().regex(IMAGE_KEY).nullable(),
+})
+menuRouter.post("/admin/menu/items/:itemId/variant-image", ...ownerGuards, validId("itemId"), async (req, res) => {
+    const parsed = variantImageSchema.safeParse(req.body)
+    if (!parsed.success) return badRequest(res, parsed.error)
+    const { groupKey, optionKey, imageKey } = parsed.data
+    const tenantId = req.tenant.tenantId
+    try {
+        if (!(await ensureGallery(tenantId, req.params.itemId))) return res.status(404).json({ code: "NOT_FOUND" })
+        // En la misma operación: el grupo y la opción existen, y la foto es de ESTE plato
+        const r = await MenuItem.updateOne(
+            {
+                _id: req.params.itemId, tenantId,
+                modifierGroups: { $elemMatch: { key: groupKey, "options.key": optionKey } },
+                ...(imageKey ? { "images.key": imageKey } : {}),
+            },
+            { $set: { "modifierGroups.$[g].options.$[o].imageKey": imageKey, updatedBy: req.user.uid } },
+            { arrayFilters: [{ "g.key": groupKey }, { "o.key": optionKey }], runValidators: true }
+        )
+        if (!r.matchedCount) return res.status(404).json({ code: "NOT_FOUND" })
+        return res.status(200).json({ ok: true })
+    } catch (error) {
+        return fail(res, "Menu variant image", error)
     }
 })
 

@@ -36,6 +36,13 @@ const Sale = require("../models/SaleSchema")
 const Employee = require("../models/EmployeeSchema")
 const { serverCurrency } = require("../models/TenantSchema")
 const cloudinary = require("../utils/cloudinary")
+// Cada opción con la URL de su foto (si el dueño le eligió una); la URL la arma el back
+const variantImages = (i) => {
+    const byKey = new Map((i.images || []).map((g) => [g.key, g]))
+    return (i.modifierGroups || []).map((g) => ({
+        ...g, options: (g.options || []).map(({ imageKey, ...o }) => ({ ...o, imageUrl: imageKey && byKey.has(imageKey) ? cloudinary.imageUrl(byKey.get(imageKey), "c_fill,w_320,h_240,f_auto,q_auto") : null })),
+    }))
+}
 const { deviceAuth, requireStaff, deviceLimiter, checkEmployeePin, checkSigner, ONLINE_MS } = require("./deviceRouter")
 const Device = require("../models/DeviceSchema")
 const { loadPrintCtx, printTargetsFor, resolvePrinter } = require("../utils/printRouting")
@@ -309,7 +316,7 @@ tableRouter.get("/device/menu", ...guards, async (req, res) => {
             items: items.filter((i) => catIds.has(String(i.categoryId))).map((i) => ({
                 id: String(i._id), categoryId: String(i.categoryId), names: i.names, descriptions: i.descriptions || {},
                 priceCents: i.priceCents, course: i.course, allergens: i.allergens || [], diet: i.diet || {},
-                modifierGroups: i.modifierGroups || [], imageUrl: cloudinary.imageUrl(i.image, "c_fill,w_480,h_360,f_auto,q_auto"),
+                modifierGroups: variantImages(i), imageUrl: cloudinary.imageUrl(i.image, "c_fill,w_480,h_360,f_auto,q_auto"),
                 soldOut: (i.soldOutIn || []).some((b) => String(b) === String(branchId)), station: i.station || "cocina",
             })),
             // Menús por pasos: solo con los platos que hoy se pueden pedir; availableNow según días y horario del local

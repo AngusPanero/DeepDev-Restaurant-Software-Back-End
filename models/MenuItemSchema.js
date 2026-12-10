@@ -20,7 +20,9 @@ const STATIONS = ["cocina", "barra"];
 const LIMITS = {
     categories: 60, items: 500, groups: 8, options: 20, name: 80, description: 300,
     maxPriceCents: 99_999_999, maxDeltaCents: 50_000_000, // alcanza también para ARS
+    images: 5, // fotos por plato
 };
+const IMAGE_KEY = /^[a-f0-9]{24}$/;
 const KEY = /^[a-z0-9-]{1,24}$/;
 
 // Texto en varios idiomas: { es: "Croquetas", en: "Croquettes", ... }
@@ -39,6 +41,8 @@ const OptionSchema = new mongoose.Schema(
         key:        { type: String, required: true, match: KEY },
         names:      { type: i18n(LIMITS.name, true), required: true },
         priceDeltaCents: { type: Number, default: 0, min: -LIMITS.maxDeltaCents, max: LIMITS.maxDeltaCents, validate: Number.isInteger },
+        // Foto de esta variante: una de las fotos del plato (images.key). La pone el router, nunca el cliente directo.
+        imageKey:   { type: String, match: IMAGE_KEY, default: null },
     },
     { _id: false }
 );
@@ -56,6 +60,7 @@ const GroupSchema = new mongoose.Schema(
 
 const ImageSchema = new mongoose.Schema(
     {
+        key:      { type: String, match: IMAGE_KEY }, // las fotos viejas (una sola por plato) no lo tienen
         publicId: { type: String, required: true, maxlength: 200 },
         version:  { type: Number, required: true },
         format:   { type: String, enum: ["jpg", "png", "webp"], required: true },
@@ -95,6 +100,9 @@ const MenuItemSchema = new mongoose.Schema(
         },
         modifierGroups: { type: [GroupSchema], default: [], validate: (v) => v.length <= LIMITS.groups },
 
+        // Fotos del plato (hasta 5) y la portada. "image" es una copia de la portada:
+        // es lo que leen la sala y la carta online, así no cambia nada para ellas.
+        images:    { type: [ImageSchema], default: [], validate: (v) => v.length <= LIMITS.images },
         image:     { type: ImageSchema, default: null },
         branchIds: { type: [{ type: mongoose.Schema.Types.ObjectId, ref: "Branch" }], default: [] },
         active:    { type: Boolean, default: true },
@@ -112,5 +120,5 @@ MenuItemSchema.index({ tenantId: 1, categoryId: 1, position: 1 });
 module.exports = {
     MenuCategory: mongoose.model("MenuCategory", MenuCategorySchema),
     MenuItem: mongoose.model("MenuItem", MenuItemSchema),
-    LANGUAGES, ALLERGENS, COURSES, STATIONS, LIMITS,
+    LANGUAGES, ALLERGENS, COURSES, STATIONS, LIMITS, IMAGE_KEY,
 };

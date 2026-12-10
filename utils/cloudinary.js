@@ -11,6 +11,9 @@
 //
 // Variables: CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET.
 // Sin ellas, las fotos quedan apagadas (503) y el resto de la carta funciona.
+// Preset de subida: "product-images" (o CLOUDINARY_UPLOAD_PRESET). Tiene que ser
+// de modo SIGNED en Cloudinary: va dentro de la firma, así que nadie puede
+// usarlo sin pasar por el back.
 // ─────────────────────────────────────────────────────────────────────────────
 const crypto = require("crypto")
 
@@ -19,15 +22,17 @@ const MAX_BYTES = 4 * 1024 * 1024 // 4 MB
 const MAX_SIDE = 6000
 const TIMEOUT_MS = 8000
 const SIGNATURE_TTL_S = 10 * 60 // Cloudinary rechaza firmas de más de 1 h; acá vencen antes
+const PRESET = /^[a-z0-9_-]{1,64}$/i
 
 const env = () => ({
     cloud: String(process.env.CLOUDINARY_CLOUD_NAME || "").trim(),
     key: String(process.env.CLOUDINARY_API_KEY || "").trim(),
     secret: String(process.env.CLOUDINARY_API_SECRET || "").trim(),
+    preset: String(process.env.CLOUDINARY_UPLOAD_PRESET || "product-images").trim(),
 })
 const enabled = () => {
     const { cloud, key, secret } = env()
-    return /^[a-z0-9_-]{1,64}$/i.test(cloud) && !!key && !!secret
+    return /^[a-z0-9_-]{1,64}$/i.test(cloud) && !!key && !!secret && PRESET.test(env().preset)
 }
 
 // Firma de Cloudinary: parámetros ordenados "a=1&b=2" + secret → SHA-1
@@ -40,10 +45,11 @@ const sign = (params) => {
 const folderFor = (tenantId, section) => `rest/${String(tenantId)}/${section}`
 
 function uploadSignature(tenantId, section) {
-    const { cloud, key } = env()
+    const { cloud, key, preset } = env()
     const timestamp = Math.floor(Date.now() / 1000)
     const publicId = `${folderFor(tenantId, section)}/${crypto.randomBytes(12).toString("hex")}`
-    const params = { allowed_formats: FORMATS.join(","), overwrite: "false", public_id: publicId, timestamp }
+    // Todo lo que va acá queda firmado: si el navegador cambia carpeta, nombre, formatos o preset, Cloudinary lo rechaza
+    const params = { allowed_formats: FORMATS.join(","), overwrite: "false", public_id: publicId, timestamp, upload_preset: preset }
     return {
         uploadUrl: `https://api.cloudinary.com/v1_1/${cloud}/image/upload`,
         fields: { ...params, api_key: key, signature: sign(params) },
@@ -92,7 +98,21 @@ async function verifyUpload(tenantId, section, publicId) {
         await destroy(publicId).catch((e) => console.error("Cloudinary destroy 🔴", e?.message))
         return { error: "IMAGE_REJECTED" }
     }
-    return { image: { publicId, version: Number(info.version), format: info.format, width: Number(info.width), height: Number(info.height) } }
+    return { image: { key: keyOf(publicId), publicId, version: Number(info.version), format: info.format, width: Number(info.width), height: Number(info.height) } }
+}
+
+// Identificador corto de una foto dentro del plato: la parte al azar del nombre
+// (las viejas que no la tienen usan un hash del nombre completo)
+const keyOf = (publicId) => {
+    const tail = String(publicId || "").split("/").pop()
+    return /^[a-f0-9]{24}$/.test(tail) ? tail : crypto.createHash("sha1").update(String(publicId)).digest("hex").slice(0, 24)
+}
+
+// Borra varias sin cortar si una falla (las que fallan quedan en el log)
+async function destroyMany(publicIds, label = "Cloudinary destroy") {
+    const ids = [...new Set((publicIds || []).filter(Boolean))]
+    const results = await Promise.allSettled(ids.map((id) => destroy(id)))
+    results.forEach((r, i) => { if (r.status === "rejected") console.error(`${label} 🔴`, ids[i], r.reason?.message) })
 }
 
 // URL de entrega armada por el servidor (recorte y formato automáticos)
@@ -101,4 +121,4 @@ const imageUrl = (image, transform = "c_fill,w_640,h_480,f_auto,q_auto") =>
         ? `https://res.cloudinary.com/${env().cloud}/image/upload/${transform}/v${image.version}/${image.publicId}`
         : null
 
-module.exports = { enabled, uploadSignature, verifyUpload, destroy, imageUrl, MAX_BYTES, FORMATS }
+module.exports = { enabled, uploadSignature, verifyUpload, destroy, destroyMany, imageUrl, keyOf, MAX_BYTES, FORMATS }
