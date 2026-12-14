@@ -58,6 +58,7 @@ const cashRouter = require("./routes/cashRouter")
 // Pedidos online (archivos propios: sin el módulo "pedidos_online" responden 404)
 const onlineRouter = require("./routes/onlineRouter")
 const stripeRouterOnline = require("./routes/stripeRouterOnline")
+const driverRouter = require("./routes/driverRouter") // reparto de pedidos online (módulo "delivery")
 const loyaltyJobs = require("./jobs/loyaltyJobs")
 const { statusRoute, maintenanceGuard } = require("./middleware/maintenance")
 
@@ -145,6 +146,7 @@ app.use(taskRouter)
 app.use(cashRouter)
 app.use(onlineRouter)
 app.use(stripeRouterOnline)
+app.use(driverRouter)
 
 app.use((req, res) => {
     res.status(404).json({ code: "NOT_FOUND" })

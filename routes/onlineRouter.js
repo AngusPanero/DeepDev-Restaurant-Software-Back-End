@@ -43,6 +43,8 @@ const { deviceAuth, requireStaff, deviceLimiter, checkEmployeePin } = require(".
 const { loadPrintCtx, printTargetsFor } = require("../utils/printRouting")
 const cloudinary = require("../utils/cloudinary")
 const mails = require("./contactRouterOnline")
+// Reparto (módulo "delivery", archivo propio): si no está, los envíos se cierran desde caja como antes
+const deliveryHooks = () => { try { return require("./driverRouter").hooks } catch { return null } }
 
 const MODULE = "pedidos_online"
 const DESK_ROLES = ["caja", "encargado", "admin"]
@@ -64,6 +66,38 @@ const fail = (res, label, error) => {
 const noCtrl = (v) => !/[\u0000-\u001F\u007F]/.test(v)
 const text = (max, min = 0) => z.string().trim().min(min).max(max).refine(noCtrl)
 const objectId = z.string().regex(OBJECT_ID)
+
+// ─── Zona de envío (sin APIs externas) ────────────────────────────────────────
+// La ubicación la da el navegador del cliente (permiso de geolocalización) y la
+// distancia en línea recta se calcula acá con la fórmula de haversine. Es un dato
+// del cliente: se puede falsear, así que solo FILTRA (el pago se cobra recién
+// cuando la caja acepta, y la caja ve la distancia, el mapa y la dirección).
+const locationSchema = z.strictObject({
+    lat: z.number().finite().min(-90).max(90),
+    lng: z.number().finite().min(-180).max(180),
+    accuracy: z.number().finite().min(0).max(100_000),
+})
+const MAX_ACCURACY_M = 2000 // peor que esto no sirve para decidir (ubicación por IP o wifi)
+function haversineKm(a, b) {
+    const R = 6371.0088, rad = (d) => (d * Math.PI) / 180
+    const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng)
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)))
+}
+const round = (n, d) => Math.round(n * 10 ** d) / 10 ** d
+// ¿Puede pedir envío desde ahí? null = el local no tiene zona configurada
+function deliveryCheck(cfg, location) {
+    if (!(cfg.deliveryRadiusKm > 0) || !cfg.origin) return null
+    const out = { radiusKm: cfg.deliveryRadiusKm, allowUnverified: !!cfg.allowUnverified, distanceKm: null, verified: false, allowed: false, reason: null, geo: null }
+    if (!location) return { ...out, allowed: out.allowUnverified, reason: "LOCATION_REQUIRED" }
+    const distanceKm = round(haversineKm(cfg.origin, location), 2)
+    const geo = { lat: round(location.lat, 5), lng: round(location.lng, 5), accuracyM: Math.round(location.accuracy), distanceKm, verified: false }
+    // Fuera de la zona: no se deja pedir aunque el dueño permita pedidos sin ubicación
+    if (distanceKm > cfg.deliveryRadiusKm) return { ...out, distanceKm: round(distanceKm, 1), reason: "OUT_OF_RANGE", geo }
+    if (location.accuracy > MAX_ACCURACY_M) return { ...out, distanceKm: round(distanceKm, 1), allowed: out.allowUnverified, reason: "LOCATION_INACCURATE", geo }
+    return { ...out, distanceKm: round(distanceKm, 1), verified: true, allowed: true, geo: { ...geo, verified: true } }
+}
+const deliveryOut = (c) => (c ? { radiusKm: c.radiusKm, allowUnverified: c.allowUnverified, distanceKm: c.distanceKm, verified: c.verified, allowed: c.allowed, reason: c.reason } : null)
 const cleanNote = (s) => String(s || "").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 200)
 const firstName = (names, langs) => [...langs, ...LANGUAGES].map((l) => names?.[l]).find(Boolean) || "—"
 const oid = (v) => new mongoose.Types.ObjectId(String(v))
@@ -115,6 +149,8 @@ const branchCfg = (settings, branchId) => {
     return {
         acceptTimeoutMin: b.acceptTimeoutMin ?? 10, deliveryFeeCents: b.deliveryFeeCents ?? 0,
         minOrderCents: b.minOrderCents ?? 0, defaultReadyMin: b.defaultReadyMin ?? 20,
+        origin: b.origin && Number.isFinite(b.origin.lat) && Number.isFinite(b.origin.lng) ? { lat: b.origin.lat, lng: b.origin.lng } : null,
+        deliveryRadiusKm: b.deliveryRadiusKm ?? 0, allowUnverified: !!b.allowUnverified,
     }
 }
 
@@ -411,7 +447,12 @@ function orderDesk(o, kitchen) {
         ...orderPublic(o, null),
         status: o.status,
         customer: { name: o.customer?.name || "", phone: o.customer?.phone || "", email: o.customer?.email || "", member: !!o.customer?.clubMember },
-        delivery: o.delivery || null, notes: o.notes || "",
+        delivery: o.delivery ? {
+            street: o.delivery.street, floor: o.delivery.floor || "", city: o.delivery.city, postalCode: o.delivery.postalCode || "", notes: o.delivery.notes || "",
+            // Para la caja: distancia y punto del móvil del cliente (o que no se pudo comprobar)
+            geo: o.delivery.geo ? { lat: o.delivery.geo.lat ?? null, lng: o.delivery.geo.lng ?? null, accuracyM: o.delivery.geo.accuracyM ?? null, distanceKm: o.delivery.geo.distanceKm ?? null, verified: !!o.delivery.geo.verified } : null,
+        } : null,
+        notes: o.notes || "",
         decision: o.decision ? { by: o.decision.by?.name || "", at: o.decision.at, readyMinutes: o.decision.readyMinutes ?? null, reasonCode: o.decision.reasonCode || null, reason: o.decision.reason || "" } : null,
         readyMarkedAt: o.readyAt, completedAt: o.completedAt,
         kitchen: kitchen || null, // { total, ready } de lo que sale por cocina y barra
@@ -441,6 +482,8 @@ onlineRouter.get("/online/config", readLimiter, needsOnline, async (req, res) =>
                     timezone: b.timezone, languages: langsOf(b),
                     retiro: orderingState(b, "retiro"), delivery: orderingState(b, "delivery"),
                     deliveryFeeCents: cfg.deliveryFeeCents, minOrderCents: cfg.minOrderCents, readyMin: cfg.defaultReadyMin,
+                    // Solo el radio (las coordenadas del local no hacen falta en el navegador)
+                    deliveryZone: cfg.deliveryRadiusKm > 0 && cfg.origin ? { radiusKm: cfg.deliveryRadiusKm, allowUnverified: cfg.allowUnverified } : null,
                 }
             }),
         })
@@ -488,7 +531,7 @@ onlineRouter.get("/online/menu/:branchId", readLimiter, needsOnline, async (req,
 })
 
 // Presupuesto: precios del servidor, envío, mínimo, horario y club (si hay sesión)
-const quoteSchema = z.strictObject({ branchId: objectId, channel: z.enum(["retiro", "delivery"]), cart: cartSchema })
+const quoteSchema = z.strictObject({ branchId: objectId, channel: z.enum(["retiro", "delivery"]), cart: cartSchema, location: locationSchema.optional() })
 onlineRouter.post("/online/quote", quoteLimiter, needsOnline, optionalCustomer, async (req, res) => {
     const parsed = quoteSchema.safeParse(req.body)
     if (!parsed.success) return bad(res)
@@ -501,12 +544,27 @@ onlineRouter.post("/online/quote", quoteLimiter, needsOnline, optionalCustomer, 
             lines: linesOut(ctx.priced.lines), problems: ctx.priced.problems,
             subtotalCents: ctx.priced.subtotal, deliveryFeeCents: ctx.fee, totalCents: ctx.priced.subtotal + ctx.fee,
             minOrderCents: ctx.cfg.minOrderCents, ordering: ctx.state, busy: ctx.busy, maxCents: MAX_ONLINE_CENTS,
+            delivery: deliveryOut(ctx.delivery),
             club: club ? { ...club, customerId: undefined } : null,
         })
     } catch (error) { return fail(res, "Online quote", error) }
 })
+// Zona de envío: ¿llegamos hasta ahí? (antes de armar el pedido). Mismo cálculo que el checkout.
+const zoneSchema = z.strictObject({ branchId: objectId, location: locationSchema.optional() })
+onlineRouter.post("/online/zone", quoteLimiter, needsOnline, async (req, res) => {
+    const parsed = zoneSchema.safeParse(req.body)
+    if (!parsed.success) return bad(res)
+    try {
+        const branch = await loadBranch(req.tenantDoc._id, parsed.data.branchId)
+        if (!branch || !branch.ordering?.enabled) return res.status(404).json({ code: "NOT_FOUND" })
+        const cfg = branchCfg(await loadSettings(req.tenantDoc._id), branch._id)
+        res.set("Cache-Control", "no-store")
+        return res.status(200).json({ delivery: deliveryOut(deliveryCheck(cfg, parsed.data.location || null)) })
+    } catch (error) { return fail(res, "Online zone", error) }
+})
+
 // Todo lo que hace falta para cobrar (lo usan el presupuesto y el checkout)
-async function quoteContext(tenant, { branchId, channel, cart }) {
+async function quoteContext(tenant, { branchId, channel, cart, location }) {
     const branch = await loadBranch(tenant._id, branchId)
     if (!branch || !branch.ordering?.enabled) return { error: { status: 404, body: { code: "NOT_FOUND" } } }
     const settings = await loadSettings(tenant._id)
@@ -517,7 +575,8 @@ async function quoteContext(tenant, { branchId, channel, cart }) {
     const fee = channel === "delivery" ? cfg.deliveryFeeCents : 0
     const state = orderingState(branch, channel)
     const busy = state.open ? await overCapacity(branch) : false
-    return { branch, settings, cfg, menu, priced, fee, state, busy }
+    const delivery = channel === "delivery" ? deliveryCheck(cfg, location || null) : null
+    return { branch, settings, cfg, menu, priced, fee, state, busy, delivery }
 }
 
 // Estado del pedido (con su token). POST: el token no viaja en la URL.
@@ -533,8 +592,11 @@ onlineRouter.post("/online/orders/:orderId/status", statusLimiter, needsOnline, 
         if (o.status === "pending" && o.acceptBy && new Date(o.acceptBy) < new Date()) { await expireOrder(o); o = await OnlineOrder.findById(o._id).lean() }
         if (["accepting", "rejecting"].includes(o.status) && o.lockedUntil && new Date(o.lockedUntil) < new Date()) { await recoverStuck(o); o = await OnlineOrder.findById(o._id).lean() }
         const branch = await Branch.findOne({ _id: o.branchId, tenantId: o.tenantId }).select("name address").lean()
+        const pub = orderPublic(o, branch)
+        // Envío con repartidor: estado del reparto, PIN de entrega y a cuánto está
+        if (o.channel === "delivery") pub.tracking = (await deliveryHooks()?.publicFor(o).catch((e) => { console.error("Reparto · estado 🔴", e?.message); return null })) || null
         res.set("Cache-Control", "no-store")
-        return res.status(200).json({ order: orderPublic(o, branch) })
+        return res.status(200).json({ order: pub })
     } catch (error) { return fail(res, "Online status", error) }
 })
 
@@ -639,13 +701,13 @@ async function recoverStuck(o) {
 }
 
 // Mails (sin await: el mail nunca frena ni rompe el pedido)
-async function mailFor(order, kind) {
+async function mailFor(order, kind, extra = {}) {
     try {
         const [tenant, branch] = await Promise.all([
             Tenant.findOne({ _id: order.tenantId }).select("name").lean(),
             Branch.findOne({ _id: order.branchId, tenantId: order.tenantId }).select("name address timezone defaultLanguage").lean(),
         ])
-        const payload = { order, restaurant: tenant?.name || "", branch, link: statusLink(order._id), reorderLink: `${statusLink(order._id)}&r=1` }
+        const payload = { order, restaurant: tenant?.name || "", branch, link: statusLink(order._id), reorderLink: `${statusLink(order._id)}&r=1`, extra }
         const r = await mails.send(kind, payload)
         await addEvent(order._id, r.sent ? `mail_${kind}` : `mail_${kind}_failed`, "")
     } catch (error) {
@@ -748,11 +810,29 @@ async function finalizeAccepted(order) {
         }
         await require("./loyaltyRouter").onSessionClosed(pseudo, saleId)
     } catch (e) { console.error("Club · pedido online 🔴", e?.message) }
-    // 5) Mail al cliente (una sola vez)
+    // 5) Envío: se crea el reparto con el PIN de entrega (va en el mail y en la pantalla del cliente)
+    let extra = {}
+    if (o.channel === "delivery") {
+        try { extra = (await deliveryHooks()?.onAccepted(o)) || {} } catch (e) { console.error("Reparto · crear 🔴", e?.message) }
+    }
+    // 6) Mail al cliente (una sola vez)
     const sent = await OnlineOrder.findOneAndUpdate({ _id: o._id, "mailed.accepted": false }, { $set: { "mailed.accepted": true } }).select("_id").lean()
-    if (sent) mailFor(await OnlineOrder.findById(o._id).lean(), "accepted")
+    if (sent) mailFor(await OnlineOrder.findById(o._id).lean(), "accepted", extra)
     await addEvent(o._id, "accepted", `cobrado ${o.totalCents}`)
     console.info(`Pedido online · aceptado · #${o.code} · ${o.totalCents}`)
+    return o
+}
+
+// Entregado: el pedido sale de la bandeja y la comanda de cocina se borra sola en 30 días
+async function completeOrder(filter, byName) {
+    const o = await OnlineOrder.findOneAndUpdate(
+        { ...filter, status: { $in: ["accepted", "ready"] } },
+        { $set: { status: "completed", completedAt: new Date() } },
+        { returnDocument: "after" }
+    ).lean()
+    if (!o) return null
+    if (o.orderId) await Order.updateOne({ _id: o.orderId, tenantId: o.tenantId }, { $set: { expireAt: new Date(Date.now() + ORDER_KEEP_MS) } })
+    await addEvent(o._id, "completed", String(byName || "").slice(0, 80))
     return o
 }
 
@@ -776,7 +856,9 @@ onlineRouter.get("/device/online/count", ...desk, async (req, res) => {
             OnlineOrder.countDocuments({ ...scope(req), status: { $in: ["accepted", "ready"] } }),
         ])
         res.set("Cache-Control", "no-store")
-        return res.status(200).json({ pending: pending.length, active, nextDeadline: pending[0]?.acceptBy || null })
+        // Repartos que piden atención (no había nadie, PIN bloqueado, incidencia, emergencia)
+        const attention = (await deliveryHooks()?.attentionCount(scope(req)).catch(() => 0)) || 0
+        return res.status(200).json({ pending: pending.length, active, attention, nextDeadline: pending[0]?.acceptBy || null })
     } catch (error) { return fail(res, "Online count", error) }
 })
 
@@ -791,14 +873,16 @@ onlineRouter.get("/device/online/orders", ...desk, async (req, res) => {
         ])
         const settings = await loadSettings(req.device.tenantId)
         const kitchen = await kitchenProgress(open)
+        // Reparto de cada envío (repartidor, estado, PIN bloqueado, incidencias)
+        const dispatch = (await deliveryHooks()?.deskFor([...open, ...done].filter((o) => o.channel === "delivery").map((o) => o._id), req.device.tenantId)) || new Map()
         res.set("Cache-Control", "no-store")
         return res.status(200).json({
-            currency: serverCurrency(), timezone: branch?.timezone || "UTC",
+            currency: serverCurrency(), timezone: branch?.timezone || "UTC", delivery: !!deliveryHooks()?.moduleOn(req.restaurant),
             defaultReadyMin: branchCfg(settings, req.device.branchId).defaultReadyMin,
             paused: branch?.ordering?.pausedUntil && new Date(branch.ordering.pausedUntil) > new Date() ? { until: branch.ordering.pausedUntil, reason: branch.ordering.pauseReason || "" } : null,
             enabled: !!branch?.ordering?.enabled,
-            open: open.map((o) => orderDesk(o, o.orderId ? kitchen.get(String(o.orderId)) : null)),
-            done: done.map((o) => orderDesk(o, null)),
+            open: open.map((o) => ({ ...orderDesk(o, o.orderId ? kitchen.get(String(o.orderId)) : null), dispatch: dispatch.get(String(o._id)) || null })),
+            done: done.map((o) => ({ ...orderDesk(o, null), dispatch: dispatch.get(String(o._id)) || null })),
         })
     } catch (error) { return fail(res, "Online desk list", error) }
 })
@@ -896,15 +980,10 @@ onlineRouter.post("/device/online/orders/:orderId/ready", ...desk, validOrder, a
 onlineRouter.post("/device/online/orders/:orderId/complete", ...desk, validOrder, async (req, res) => {
     if (!z.strictObject({}).safeParse(req.body || {}).success) return bad(res)
     try {
-        const o = await OnlineOrder.findOneAndUpdate(
-            { _id: req.params.orderId, ...scope(req), status: { $in: ["accepted", "ready"] } },
-            { $set: { status: "completed", completedAt: new Date() } },
-            { returnDocument: "after" }
-        ).lean()
+        // Un envío con repartidor se cierra en el reparto (con el PIN del cliente), no desde acá
+        if (await deliveryHooks()?.hasActive(req.params.orderId)) return res.status(409).json({ code: "USE_DELIVERY" })
+        const o = await completeOrder({ _id: req.params.orderId, ...scope(req) }, req.staff.name)
         if (!o) return res.status(409).json({ code: "ORDER_CHANGED" })
-        // La comanda deja la pantalla de cocina y se borra sola en 30 días (como las de mesa)
-        if (o.orderId) await Order.updateOne({ _id: o.orderId, tenantId: o.tenantId }, { $set: { expireAt: new Date(Date.now() + ORDER_KEEP_MS) } })
-        await addEvent(o._id, "completed", req.staff.name)
         return res.status(200).json({ order: orderDesk(o, null) })
     } catch (error) { return fail(res, "Online complete", error) }
 })
@@ -934,7 +1013,11 @@ const settingsSchema = z.strictObject({
         deliveryFeeCents: z.number().int().min(0).max(10_000_000),
         minOrderCents: z.number().int().min(0).max(100_000_000),
         defaultReadyMin: z.number().int().min(5).max(180),
-    })).max(40),
+        origin: z.strictObject({ lat: z.number().finite().min(-90).max(90), lng: z.number().finite().min(-180).max(180) }).nullable(),
+        deliveryRadiusKm: z.number().finite().min(0).max(50).refine((n) => Math.abs(n * 10 - Math.round(n * 10)) < 1e-9, "un decimal"),
+        allowUnverified: z.boolean(),
+    }).refine((b) => !(b.deliveryRadiusKm > 0) || !!b.origin, "Con radio hace falta la ubicación del local")
+      .refine((b) => !b.origin || !(b.origin.lat === 0 && b.origin.lng === 0), "0,0 no es una ubicación real")).max(40),
 })
 const ownerModule = async (req, res, next) => {
     try {
@@ -968,7 +1051,7 @@ onlineRouter.put("/admin/online/settings", ...ownerGuards, ownerModule, ownerSig
             { $set: { setsEnabled: parsed.data.setsEnabled, branches: parsed.data.branches.map((b) => ({ ...b, branchId: oid(b.branchId) })), updatedAt: new Date() }, $setOnInsert: { tenantId } },
             { upsert: true, runValidators: true }
         )
-        await audit(req, "online", "ok", `pedidos online: menús ${parsed.data.setsEnabled ? "sí" : "no"} · ${parsed.data.branches.map((b) => `${b.branchId.slice(-4)} ${b.acceptTimeoutMin}min envío ${b.deliveryFeeCents}`).join(" · ")}`)
+        await audit(req, "online", "ok", `pedidos online: menús ${parsed.data.setsEnabled ? "sí" : "no"} · ${parsed.data.branches.map((b) => `${b.branchId.slice(-4)} ${b.acceptTimeoutMin}min envío ${b.deliveryFeeCents} radio ${b.deliveryRadiusKm}km${b.allowUnverified ? " sin ubicación ok" : ""}`).join(" · ")}`)
         return res.status(200).json({ ok: true })
     } catch (error) { return fail(res, "Online settings save", error) }
 })
@@ -991,6 +1074,7 @@ module.exports = onlineRouter
 module.exports.internals = {
     loadTenant, onlineOn, needsOnline, optionalCustomer, quoteContext, cartSchema, clubFor, pointsQuote, couponAmountOnline, couponLabel,
     releaseDiscount, statusToken, statusLink, tokenOk, addEvent, mailFor, finalizeAccepted, expireOrder, closeUnpaid, sweep, orderPublic,
+    locationSchema, deliveryCheck, haversineKm, loadSettings, branchCfg, completeOrder, PAID,
     MAX_ONLINE_CENTS, LIMITS,
 }
 module.exports.kitchenSessions = kitchenSessions

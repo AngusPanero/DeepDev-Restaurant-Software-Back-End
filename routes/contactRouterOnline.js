@@ -7,6 +7,13 @@
 //   rejected → rechazado o sin respuesta: el motivo que puso el restaurante, lo
 //              que no hay, que NO se cobró, y un link para volver a pedir.
 //   ready    → listo para retirar / sale en breve.
+//   Reparto (si el restaurante tiene repartidores):
+//   accepted → además lleva el PIN de entrega (4 dígitos: solo el cliente lo tiene)
+//   on_route → salió el repartidor (con el PIN)
+//   near     → está llegando
+//   absent   → pasó y no había nadie: hora, PIN y teléfono del local
+//   pickup   → lo puedes retirar en el local con tu PIN
+//   delivered→ entregado (en mano, recepción, puerta o a quién)
 //
 // Seguridad: la dirección sale SIEMPRE del pedido guardado (validada al pagar
 // y solo después de que Stripe autorizó la tarjeta: nadie puede usar esto para
@@ -75,6 +82,10 @@ function where(order, branch) {
     return `Recoger en ${oneLine(branch?.name, 80)}${branch?.address?.street ? ` · ${oneLine(branch.address.street, 120)}` : ""}`
 }
 
+const PLACE_TEXT = { hand: "en mano", reception: "en recepción o portería", door: "en la puerta", other: "a otra persona", local: "en el local" }
+// Bloque grande con el PIN (lo dice el cliente al repartidor)
+const pinLine = (pin) => (/^\d{4}$/.test(String(pin || "")) ? `Tu PIN de entrega es <b style="font-size:22px;letter-spacing:0.18em;">${pin}</b>. Díselo al repartidor solo cuando tengas el pedido.` : "")
+
 const KINDS = {
     received: (o, b) => ({
         subject: `Recibimos tu pedido #${o.code}`,
@@ -87,7 +98,7 @@ const KINDS = {
         button: "Ver el estado del pedido",
         foot: "Si cerraste la página, sigue el estado desde este email (revisa también la carpeta de spam o promociones).",
     }),
-    accepted: (o, b) => ({
+    accepted: (o, b, x = {}) => ({
         subject: `Tu pedido #${o.code} está confirmado`,
         label: "Pedido confirmado",
         title: "Pedido confirmado",
@@ -96,9 +107,61 @@ const KINDS = {
             o.decision?.readyAt
                 ? (o.channel === "delivery" ? `Sale aproximadamente a las <b>${escapeHtml(timeIn(o.decision.readyAt, b?.timezone))}</b>.` : `Estará listo aproximadamente a las <b>${escapeHtml(timeIn(o.decision.readyAt, b?.timezone))}</b>. Di el código <b>#${escapeHtml(o.code)}</b> en el mostrador.`)
                 : "",
+            o.channel === "delivery" ? pinLine(x.pin) : "",
         ].filter(Boolean),
         button: "Ver el estado del pedido",
-        foot: "Gracias por tu pedido.",
+        foot: o.channel === "delivery" && x.pin ? "No compartas el PIN por mensaje: el repartidor lo necesita para entregarte el pedido." : "Gracias por tu pedido.",
+    }),
+    on_route: (o, b, x = {}) => ({
+        subject: `Tu pedido #${o.code} va en camino`,
+        label: "En camino",
+        title: "Tu pedido va en camino",
+        intro: [`${x.driverName ? escapeHtml(oneLine(x.driverName, 40)) : "El repartidor"} ya salió del local con tu pedido.`, pinLine(x.pin)].filter(Boolean),
+        button: "Seguir el pedido",
+        foot: "Ten el teléfono a mano por si el repartidor necesita llamarte.",
+    }),
+    near: (o, b, x = {}) => ({
+        subject: `Tu pedido #${o.code} está llegando`,
+        label: "Llegando",
+        title: "Está llegando",
+        intro: [`${x.driverName ? escapeHtml(oneLine(x.driverName, 40)) : "El repartidor"} está a pocos minutos. Ten a mano tu PIN de entrega.`],
+        button: "Ver mi PIN",
+        foot: "",
+    }),
+    absent: (o, b, x = {}) => ({
+        subject: `Pasamos con tu pedido #${o.code} y no había nadie`,
+        label: "No pudimos entregarlo",
+        title: "No había nadie",
+        intro: [
+            `El repartidor pasó por tu dirección a las <b>${escapeHtml(timeIn(x.at || new Date(), b?.timezone))}</b> y no pudo entregarte el pedido.`,
+            x.localPhone ? `Llama al local al <b>${escapeHtml(oneLine(x.localPhone, 30))}</b> para coordinar un nuevo intento o pasar a buscarlo.` : "El local se va a comunicar contigo para coordinar un nuevo intento o que pases a buscarlo.",
+            pinLine(x.pin),
+        ].filter(Boolean),
+        button: "Ver el estado del pedido",
+        foot: "Guarda este email: queda como registro de la visita.",
+    }),
+    pickup: (o, b, x = {}) => ({
+        subject: `Puedes retirar tu pedido #${o.code} en el local`,
+        label: "Retiro en el local",
+        title: "Pásalo a buscar",
+        intro: [
+            `Tu pedido te espera en <b>${escapeHtml(oneLine(b?.name, 80))}</b>${b?.address?.street ? ` (${escapeHtml(oneLine(b.address.street, 120))})` : ""}.`,
+            pinLine(x.pin).replace("al repartidor solo cuando tengas el pedido", "en el mostrador para retirarlo"),
+            x.localPhone ? `Teléfono del local: <b>${escapeHtml(oneLine(x.localPhone, 30))}</b>.` : "",
+        ].filter(Boolean),
+        button: "Ver el estado del pedido",
+        foot: "",
+    }),
+    delivered: (o, b, x = {}) => ({
+        subject: `Tu pedido #${o.code} fue entregado`,
+        label: "Entregado",
+        title: "Pedido entregado",
+        intro: [
+            `Lo entregamos ${escapeHtml(PLACE_TEXT[x.place] || "")}${x.place === "other" && x.receiverName ? ` (${escapeHtml(oneLine(x.receiverName, 80))})` : ""}.`,
+            ["reception", "door", "other"].includes(x.place) ? "En la página del pedido puedes ver la foto de la entrega durante 15 días." : "",
+        ].filter(Boolean),
+        button: "Ver el pedido",
+        foot: "¡Que lo disfrutes!",
     }),
     rejected: (o, b) => {
         const code = o.decision?.reasonCode || (o.status === "expired" ? "sin_respuesta" : "otro")
@@ -128,12 +191,12 @@ const KINDS = {
     }),
 }
 
-// kind: received | accepted | rejected | ready
-async function send(kind, { order, restaurant, branch, link, reorderLink }) {
+// kind: received | accepted | rejected | ready | on_route | near | absent | pickup | delivered
+async function send(kind, { order, restaurant, branch, link, reorderLink, extra }) {
     try {
         const to = singleLine(String(order?.customer?.email || "")).toLowerCase()
         if (!to || to.length > 254 || !EMAIL_RE.test(to) || !KINDS[kind]) return { sent: false, invalid: true }
-        const t = KINDS[kind](order, branch)
+        const t = KINDS[kind](order, branch, extra || {})
         const brand = oneLine(restaurant, 80) || oneLine(branch?.name, 80) || "Restaurante"
         const det = detail(order)
         const href = t.reorder ? reorderLink : link

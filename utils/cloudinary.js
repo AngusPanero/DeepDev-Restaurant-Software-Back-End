@@ -121,4 +121,65 @@ const imageUrl = (image, transform = "c_fill,w_640,h_480,f_auto,q_auto") =>
         ? `https://res.cloudinary.com/${env().cloud}/image/upload/${transform}/v${image.version}/${image.publicId}`
         : null
 
-module.exports = { enabled, uploadSignature, verifyUpload, destroy, destroyMany, imageUrl, keyOf, MAX_BYTES, FORMATS }
+// ─── Fotos PRIVADAS (entregas de los repartidores) ───────────────────────────
+// type "authenticated": no hay URL pública. Al subir, Cloudinary la reduce a
+// 1600 px (la re-codifica y le quita los metadatos: GPS, modelo del móvil). Solo
+// el servidor la lee (descarga firmada) y la entrega a quien corresponde.
+const PRIVATE_TRANSFORM = "c_limit,w_1600,h_1600,q_auto:good"
+function privateUploadSignature(tenantId, section) {
+    const { cloud, key, preset } = env()
+    const timestamp = Math.floor(Date.now() / 1000)
+    const publicId = `${folderFor(tenantId, section)}/${crypto.randomBytes(12).toString("hex")}`
+    const params = { allowed_formats: FORMATS.join(","), overwrite: "false", public_id: publicId, timestamp, transformation: PRIVATE_TRANSFORM, type: "authenticated", upload_preset: preset }
+    return {
+        uploadUrl: `https://api.cloudinary.com/v1_1/${cloud}/image/upload`,
+        fields: { ...params, api_key: key, signature: sign(params) },
+        publicId, maxBytes: MAX_BYTES, formats: FORMATS, expiresInSeconds: SIGNATURE_TTL_S,
+    }
+}
+async function inspectPrivate(publicId) {
+    const { cloud, key, secret } = env()
+    const url = `https://api.cloudinary.com/v1_1/${cloud}/resources/image/authenticated/${publicId.split("/").map(encodeURIComponent).join("/")}`
+    const res = await fetch(url, { headers: { Authorization: `Basic ${Buffer.from(`${key}:${secret}`).toString("base64")}` }, signal: AbortSignal.timeout(TIMEOUT_MS) })
+    if (res.status === 404) return null
+    if (!res.ok) throw new Error(`Cloudinary ${res.status}`)
+    return res.json()
+}
+async function destroyPrivate(publicId) {
+    if (!enabled() || !publicId) return
+    const { cloud, key } = env()
+    const params = { invalidate: "true", public_id: publicId, timestamp: Math.floor(Date.now() / 1000), type: "authenticated" }
+    const body = new URLSearchParams({ ...Object.fromEntries(Object.entries(params).map(([k, v]) => [k, String(v)])), api_key: key, signature: sign(params) })
+    const res = await fetch(`https://api.cloudinary.com/v1_1/${cloud}/image/destroy`, { method: "POST", body, signal: AbortSignal.timeout(TIMEOUT_MS) })
+    if (!res.ok) throw new Error(`Cloudinary destroy ${res.status}`)
+    const out = await res.json().catch(() => ({}))
+    // "not found" también cuenta como borrada (ya no existe)
+    if (out.result && !["ok", "not found"].includes(out.result)) throw new Error(`Cloudinary destroy ${out.result}`)
+}
+// Comprueba la foto privada subida (carpeta, formato, tamaño). Si no cumple, la borra.
+async function verifyPrivateUpload(tenantId, section, publicId) {
+    const prefix = `${folderFor(tenantId, section)}/`
+    if (typeof publicId !== "string" || !publicId.startsWith(prefix) || !/^[a-f0-9]{24}$/.test(publicId.slice(prefix.length))) return { error: "IMAGE_INVALID" }
+    const info = await inspectPrivate(publicId)
+    if (!info) return { error: "IMAGE_NOT_FOUND" }
+    const ok = FORMATS.includes(info.format) && info.resource_type === "image" && info.type === "authenticated"
+        && Number(info.bytes) > 0 && Number(info.bytes) <= MAX_BYTES && Number(info.width) > 0 && Number(info.height) > 0
+    if (!ok) {
+        await destroyPrivate(publicId).catch((e) => console.error("Cloudinary destroy 🔴", e?.message))
+        return { error: "IMAGE_REJECTED" }
+    }
+    return { image: { publicId, version: Number(info.version), format: info.format, bytes: Number(info.bytes) } }
+}
+// Bytes de una foto privada (descarga firmada que vence en 1 min; la URL nunca sale del servidor)
+async function readPrivate(publicId, format, maxBytes = MAX_BYTES) {
+    const { cloud, key } = env()
+    const params = { expires_at: Math.floor(Date.now() / 1000) + 60, format, public_id: publicId, timestamp: Math.floor(Date.now() / 1000), type: "authenticated" }
+    const q = new URLSearchParams({ ...Object.fromEntries(Object.entries(params).map(([k, v]) => [k, String(v)])), api_key: key, signature: sign(params) })
+    const res = await fetch(`https://api.cloudinary.com/v1_1/${cloud}/image/download?${q}`, { signal: AbortSignal.timeout(TIMEOUT_MS) })
+    if (!res.ok) throw new Error(`Cloudinary download ${res.status}`)
+    const buf = Buffer.from(await res.arrayBuffer())
+    if (buf.length > maxBytes) throw new Error("Cloudinary download demasiado grande")
+    return buf
+}
+
+module.exports = { enabled, uploadSignature, verifyUpload, destroy, destroyMany, imageUrl, keyOf, MAX_BYTES, FORMATS, privateUploadSignature, verifyPrivateUpload, destroyPrivate, readPrivate }

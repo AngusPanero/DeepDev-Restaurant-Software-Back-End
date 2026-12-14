@@ -94,6 +94,16 @@ const OnlineOrderSchema = new mongoose.Schema(
                 street: { type: String, maxlength: LIMITS.street, required: true }, floor: { type: String, maxlength: 40, default: "" },
                 city: { type: String, maxlength: LIMITS.city, required: true }, postalCode: { type: String, maxlength: LIMITS.postal, default: "" },
                 notes: { type: String, maxlength: LIMITS.note, default: "" },
+                // Ubicación del móvil del cliente al pedir (solo envíos con zona). La da el
+                // navegador del cliente: sirve para filtrar, la caja igual revisa la dirección.
+                geo: {
+                    type: new mongoose.Schema({
+                        lat: { type: Number, min: -90, max: 90 }, lng: { type: Number, min: -180, max: 180 },
+                        accuracyM: { type: Number, min: 0, max: 100_000 }, distanceKm: { type: Number, min: 0, max: 40_000 },
+                        verified: { type: Boolean, default: false }, // false = sin ubicación (lo permitió el dueño): revisar a mano
+                    }, { _id: false }),
+                    default: null,
+                },
             }, { _id: false }),
             default: null,
         },
@@ -174,6 +184,13 @@ const OnlineSettingsSchema = new mongoose.Schema(
                 deliveryFeeCents: { type: Number, min: 0, max: 10_000_000, default: 0, validate: Number.isInteger },
                 minOrderCents:    { type: Number, min: 0, max: 100_000_000, default: 0, validate: Number.isInteger },
                 defaultReadyMin:  { type: Number, min: 5, max: 180, default: 20, validate: Number.isInteger },
+                // Zona de envío: radio en km desde el local (0 = sin límite)
+                origin: {
+                    type: new mongoose.Schema({ lat: { type: Number, min: -90, max: 90, required: true }, lng: { type: Number, min: -180, max: 180, required: true } }, { _id: false }),
+                    default: null,
+                },
+                deliveryRadiusKm: { type: Number, min: 0, max: 50, default: 0 },
+                allowUnverified:  { type: Boolean, default: false }, // sin ubicación del cliente: dejar pedir y que la caja revise
             }, { _id: false })],
             default: [],
             validate: (v) => v.length <= 40,

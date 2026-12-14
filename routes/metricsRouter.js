@@ -11,6 +11,15 @@
 //   Propinas     = las cargadas al cobrar + las que quedaron en la mesa − devueltas.
 //   Las fechas son días del local (su zona horaria), no del navegador.
 //
+//   Pedidos online: sus ventas (canal retiro / envío) se separan de las de sala.
+//   "kpi" y los bloques de mesas (mesas, comensales, tiempo, personal, mapa de
+//   calor) son SOLO sala; las ventas online van en "online" (cobrado, devuelto,
+//   rechazados y anulados por motivo, tiempo de respuesta, retiro / envío…) y en
+//   el total. Platos, categorías, formas de pago y locales suman los dos canales
+//   (en formas de pago lo online aparece aparte, no como datáfono). Si el
+//   restaurante no tiene el módulo de pedidos online (o no existe el modelo),
+//   "online" es null y todo queda como antes.
+//
 // Seguridad: ownerGuards (token verificado + rol admin + dueño activo), solo
 // lectura, restaurante SIEMPRE del token, el local se valida contra la base,
 // rango máximo de 366 días, límite de pedidos por usuario, errores genéricos.
@@ -29,6 +38,9 @@ const { serverCurrency } = require("../models/TenantSchema")
 const { clientKey } = require("../middleware/rateLimitMiddleware")
 const { ownerGuards } = require("../middleware/ownerGuard")
 const { localToUtc } = require("./reservationRouter")
+// Pedidos online: archivo propio (puede no estar en un cliente sin ese módulo)
+let OnlineOrder = null
+try { ({ OnlineOrder } = require("../models/OnlineOrderSchema")) } catch { OnlineOrder = null }
 
 const YMD = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/
 const OBJECT_ID = /^[a-f0-9]{24}$/i
@@ -62,6 +74,10 @@ const todayIn = (tz) => {
 const NET = { $subtract: ["$paidCents", { $ifNull: ["$refundedCents", 0] }] }
 const TIPS = { $subtract: [{ $ifNull: ["$tipCents", 0] }, { $ifNull: ["$refundedTipCents", 0] }] }
 const MINUTES = { $divide: [{ $subtract: ["$closedAt", "$openedAt"] }, 60_000] }
+// Venta de un pedido online (retiro / envío). Las de sala no tienen canal o dicen "sala"
+const IS_ONLINE = { $in: [{ $ifNull: ["$channel", "sala"] }, ["retiro", "delivery"]] }
+const ONLY_SALA = { $match: { channel: { $nin: ["retiro", "delivery"] } } }
+const ONLY_ONLINE = { $match: { channel: { $in: ["retiro", "delivery"] } } }
 const totals = () => ({
     tickets: { $sum: 1 },
     netCents: { $sum: NET },
@@ -94,18 +110,28 @@ function salesPipeline(range, tz) {
         { $match: salesMatch(range) },
         {
             $facet: {
-                kpi: [{ $group: { _id: null, ...totals() } }],
+                // _id false = sala, true = online
+                kpi: [{ $group: { _id: IS_ONLINE, ...totals() } }],
                 byDay: [
-                    { $group: { _id: { $dateToString: { format: "%Y-%m-%d", date: "$closedAt", timezone: tz } }, tickets: { $sum: 1 }, netCents: { $sum: NET }, tipsCents: { $sum: TIPS }, guests: { $sum: { $ifNull: ["$guests", 0] } } } },
+                    {
+                        $group: {
+                            _id: { $dateToString: { format: "%Y-%m-%d", date: "$closedAt", timezone: tz } },
+                            tickets: { $sum: { $cond: [IS_ONLINE, 0, 1] } }, netCents: { $sum: { $cond: [IS_ONLINE, 0, NET] } },
+                            tipsCents: { $sum: { $cond: [IS_ONLINE, 0, TIPS] } }, guests: { $sum: { $cond: [IS_ONLINE, 0, { $ifNull: ["$guests", 0] }] } },
+                            onlineOrders: { $sum: { $cond: [IS_ONLINE, 1, 0] } }, onlineCents: { $sum: { $cond: [IS_ONLINE, NET, 0] } },
+                        },
+                    },
                     { $sort: { _id: 1 } },
                 ],
-                // Cuándo llega la gente: día de la semana (1 = lunes) × hora de apertura de la mesa
+                // Cuándo llega la gente: día de la semana (1 = lunes) × hora de apertura de la mesa (solo sala)
                 heat: [
+                    ONLY_SALA,
                     { $group: { _id: { d: { $isoDayOfWeek: { date: "$openedAt", timezone: tz } }, h: { $hour: { date: "$openedAt", timezone: tz } } }, tickets: { $sum: 1 }, netCents: { $sum: NET }, guests: { $sum: { $ifNull: ["$guests", 0] } } } },
                 ],
+                // Lo cobrado online va como "online" (Stripe en la web), no como datáfono
                 methods: [
                     { $unwind: "$payments" },
-                    { $group: { _id: "$payments.method", count: { $sum: 1 }, amountCents: { $sum: "$payments.amountCents" }, tipCents: { $sum: { $ifNull: ["$payments.tipCents", 0] } } } },
+                    { $group: { _id: { $cond: [IS_ONLINE, "online", "$payments.method"] }, count: { $sum: 1 }, amountCents: { $sum: "$payments.amountCents" }, tipCents: { $sum: { $ifNull: ["$payments.tipCents", 0] } } } },
                 ],
                 tableTips: [
                     { $unwind: "$tableTips" },
@@ -121,6 +147,7 @@ function salesPipeline(range, tz) {
                     { $limit: 50 },
                 ],
                 refunds: [
+                    ONLY_SALA,
                     { $unwind: "$refunds" },
                     { $group: { _id: "$refunds.reason", count: { $sum: 1 }, amountCents: { $sum: { $ifNull: ["$refunds.amountCents", 0] } } } },
                 ],
@@ -131,34 +158,103 @@ function salesPipeline(range, tz) {
                     { $limit: MAX_ITEMS },
                 ],
                 staff: [
+                    ONLY_SALA,
                     { $group: { _id: { $ifNull: ["$openedBy.id", null] }, name: { $last: "$openedBy.name" }, ...totals() } },
                     { $sort: { netCents: -1 } },
                     { $limit: 100 },
                 ],
                 branches: [
-                    { $group: { _id: "$branchId", tickets: { $sum: 1 }, netCents: { $sum: NET }, tipsCents: { $sum: TIPS }, guests: { $sum: { $ifNull: ["$guests", 0] } } } },
+                    {
+                        $group: {
+                            _id: "$branchId", tickets: { $sum: { $cond: [IS_ONLINE, 0, 1] } }, netCents: { $sum: NET }, tipsCents: { $sum: TIPS }, guests: { $sum: { $ifNull: ["$guests", 0] } },
+                            onlineOrders: { $sum: { $cond: [IS_ONLINE, 1, 0] } }, onlineCents: { $sum: { $cond: [IS_ONLINE, NET, 0] } },
+                        },
+                    },
                 ],
                 duration: [
+                    ONLY_SALA,
                     { $group: { _id: bucket(MINUTES, [30, 60, 90, 120, 180]), tickets: { $sum: 1 }, netCents: { $sum: NET } } },
                     { $sort: { _id: 1 } },
                 ],
                 party: [
+                    ONLY_SALA,
                     { $group: { _id: bucket({ $ifNull: ["$guests", 0] }, [1, 2, 3, 5, 7]), tickets: { $sum: 1 }, netCents: { $sum: NET } } },
                     { $sort: { _id: 1 } },
                 ],
                 discounts: [
+                    ONLY_SALA,
                     { $match: { discountCents: { $gt: 0 } } },
                     { $group: { _id: { $ifNull: ["$discount.kind", "otro"] }, count: { $sum: 1 }, amountCents: { $sum: "$discountCents" } } },
                 ],
                 channels: [
                     { $group: { _id: { $ifNull: ["$channel", "sala"] }, tickets: { $sum: 1 }, netCents: { $sum: NET } } },
                 ],
+                // Devoluciones de pedidos online ya cobrados (desde Cobros en caja)
+                onlineRefunds: [
+                    ONLY_ONLINE,
+                    { $unwind: "$refunds" },
+                    { $group: { _id: "$refunds.reason", count: { $sum: 1 }, amountCents: { $sum: { $ifNull: ["$refunds.amountCents", 0] } } } },
+                ],
+                // Descuentos del club usados en pedidos online
+                onlineDiscounts: [
+                    ONLY_ONLINE,
+                    { $match: { discountCents: { $gt: 0 } } },
+                    { $group: { _id: { $ifNull: ["$discount.kind", "otro"] }, count: { $sum: 1 }, amountCents: { $sum: "$discountCents" } } },
+                ],
             },
         },
     ]
 }
 // Período anterior: solo los totales, para comparar
-const kpiPipeline = (range) => [{ $match: salesMatch(range) }, { $group: { _id: null, ...totals() } }]
+const kpiPipeline = (range) => [{ $match: salesMatch(range) }, { $group: { _id: IS_ONLINE, ...totals() } }]
+
+// ─── Pedidos online (lo que pasó con cada pedido pagado, se haya cobrado o no) ─
+// Por fecha del pedido. "draft" / "cancelled" = el cliente no terminó de pagar.
+const ACCEPTED = ["accepted", "ready", "completed"]
+const CLOSED_UNPAID = ["rejected", "expired"]
+function onlinePipeline({ tenantId, branchId, from, to }) {
+    const m = { tenantId, createdAt: { $gte: from, $lt: to } }
+    if (branchId) m.branchId = branchId
+    return [
+        { $match: m },
+        {
+            $facet: {
+                status: [{ $group: { _id: "$status", count: { $sum: 1 }, totalCents: { $sum: "$totalCents" } } }],
+                // Rechazados por el local y vencidos sin respuesta: por motivo (no se cobraron)
+                reasons: [
+                    { $match: { status: { $in: CLOSED_UNPAID } } },
+                    { $group: { _id: { $ifNull: ["$decision.reasonCode", "otro"] }, count: { $sum: 1 }, totalCents: { $sum: "$totalCents" } } },
+                    { $sort: { count: -1 } },
+                ],
+                channels: [
+                    { $match: { status: { $in: ACCEPTED } } },
+                    { $group: { _id: "$channel", count: { $sum: 1 }, totalCents: { $sum: "$totalCents" }, feeCents: { $sum: { $ifNull: ["$deliveryFeeCents", 0] } } } },
+                ],
+                // Cuánto tarda la caja en responder (aceptar o rechazar a mano)
+                response: [
+                    { $match: { "decision.at": { $ne: null }, "stripe.authorizedAt": { $ne: null }, "decision.by.id": { $ne: null } } },
+                    { $group: { _id: null, count: { $sum: 1 }, ms: { $sum: { $subtract: ["$decision.at", "$stripe.authorizedAt"] } } } },
+                ],
+                // Qué productos faltaron (rechazos por falta de stock)
+                missing: [
+                    { $match: { status: { $in: CLOSED_UNPAID }, "decision.reasonCode": "sin_stock" } },
+                    { $unwind: "$decision.unavailable" },
+                    { $group: { _id: "$decision.unavailable.name", count: { $sum: 1 } } },
+                    { $sort: { count: -1 } },
+                    { $limit: 10 },
+                ],
+                // Quién respondió los pedidos (aceptados y rechazados a mano)
+                staff: [
+                    { $match: { "decision.by.id": { $ne: null }, status: { $in: [...ACCEPTED, ...CLOSED_UNPAID] } } },
+                    { $group: { _id: "$decision.by.id", name: { $last: "$decision.by.name" }, accepted: { $sum: { $cond: [{ $in: ["$status", ACCEPTED] }, 1, 0] } }, rejected: { $sum: { $cond: [{ $in: ["$status", ACCEPTED] }, 0, 1] } } } },
+                    { $sort: { accepted: -1 } },
+                    { $limit: 30 },
+                ],
+            },
+        },
+    ]
+}
+const ONLINE_REASONS = ["sin_stock", "cerrado", "demora", "direccion", "otro", "sin_respuesta", "pago"]
 
 function reservationsPipeline({ tenantId, branchId, from, to }) {
     const m = { tenantId, startAt: { $gte: from, $lt: to } }
@@ -188,7 +284,7 @@ function fillDays(rows, fromYmd, toYmd) {
     const out = []
     for (let d = fromYmd; d <= toYmd; d = addDays(d, 1)) {
         const r = by.get(d)
-        out.push({ date: d, tickets: r?.tickets || 0, netCents: r?.netCents || 0, tipsCents: r?.tipsCents || 0, guests: r?.guests || 0 })
+        out.push({ date: d, tickets: r?.tickets || 0, netCents: r?.netCents || 0, tipsCents: r?.tipsCents || 0, guests: r?.guests || 0, onlineOrders: r?.onlineOrders || 0, onlineCents: r?.onlineCents || 0 })
     }
     return out
 }
@@ -209,7 +305,40 @@ const BUCKET_LABELS = {
 }
 const bucketsOut = (rows, kind) => rows.map((r) => ({ key: String(r._id), label: BUCKET_LABELS[kind][r._id] ?? String(r._id), tickets: r.tickets, netCents: r.netCents }))
 
-function shape({ facet, prev, reservations, categories, branchNames, newMembers, fromYmd, toYmd, prevFrom, prevTo, tz, branch, club }) {
+// Separa la agrupación por canal (_id false = sala, true = online)
+const pick = (rows, online) => (rows || []).find((r) => r._id === online)
+function onlineOut(o, salesOnline, prevSalesOnline, f) {
+    if (!o) return null
+    const st = Object.fromEntries((o.status || []).map((r) => [r._id, r]))
+    const n = (k) => st[k]?.count || 0
+    const cents = (k) => st[k]?.totalCents || 0
+    const accepted = ACCEPTED.reduce((a, k) => a + n(k), 0)
+    const rejected = n("rejected"), expired = n("expired"), review = n("review")
+    const waiting = n("pending") + n("accepting") + n("rejecting")
+    const answered = accepted + rejected + expired
+    const resp = o.response?.[0]
+    const k = kpiOut(salesOnline)
+    const pk = kpiOut(prevSalesOnline)
+    return {
+        // Lo cobrado (de las ventas, igual que la sala): neto = cobrado − devuelto
+        netCents: k.netCents, chargedCents: k.netCents + k.refundedCents, refundedCents: k.refundedCents, orders: k.tickets, avgTicketCents: k.avgTicketCents,
+        discountCents: k.discountCents, prevNetCents: pk.netCents, prevOrders: pk.tickets,
+        // Embudo (por fecha del pedido)
+        received: answered + review + waiting, accepted, rejected, expired, review, waiting,
+        abandoned: n("draft") + n("cancelled"),
+        notChargedCents: CLOSED_UNPAID.reduce((a, s) => a + cents(s), 0) + cents("review"),
+        acceptRate: answered ? Math.round((accepted / answered) * 1000) / 10 : 0,
+        avgResponseSec: resp?.count ? Math.round(resp.ms / resp.count / 1000) : null,
+        reasons: (o.reasons || []).map((r) => ({ reason: ONLINE_REASONS.includes(r._id) ? r._id : "otro", count: r.count, totalCents: r.totalCents })),
+        channels: (o.channels || []).map((r) => ({ channel: r._id === "delivery" ? "delivery" : "retiro", count: r.count, totalCents: r.totalCents, feeCents: r.feeCents })),
+        missing: (o.missing || []).filter((r) => r._id).map((r) => ({ name: String(r._id), count: r.count })),
+        staff: (o.staff || []).map((r) => ({ name: r.name || "—", accepted: r.accepted, rejected: r.rejected })),
+        refunds: (f.onlineRefunds || []).map((r) => ({ reason: r._id || "otro", count: r.count, amountCents: r.amountCents })),
+        discounts: (f.onlineDiscounts || []).map((r) => ({ kind: r._id, count: r.count, amountCents: r.amountCents })),
+    }
+}
+
+function shape({ facet, prev, reservations, categories, branchNames, newMembers, fromYmd, toYmd, prevFrom, prevTo, tz, branch, club, online }) {
     const f = facet || {}
     const tableTips = Object.fromEntries((f.tableTips || []).map((r) => [r._id, { count: r.count, amountCents: r.amountCents }]))
     const methods = (f.methods || []).map((r) => ({ method: r._id, count: r.count, amountCents: r.amountCents, tipCents: r.tipCents, tableTipCents: tableTips[r._id]?.amountCents || 0 }))
@@ -234,8 +363,11 @@ function shape({ facet, prev, reservations, categories, branchNames, newMembers,
         currency: serverCurrency(), timezone: tz, branch: branch ? String(branch) : "all",
         range: { from: fromYmd, to: toYmd, days: daysBetween(fromYmd, toYmd) + 1 },
         previous: { from: prevFrom, to: prevTo },
-        kpi: kpiOut(f.kpi?.[0]),
-        prevKpi: kpiOut(prev?.[0]),
+        kpi: kpiOut(pick(f.kpi, false)),      // solo sala
+        prevKpi: kpiOut(pick(prev, false)),
+        // Sala + online (lo que entró al restaurante)
+        total: { netCents: kpiOut(pick(f.kpi, false)).netCents + kpiOut(pick(f.kpi, true)).netCents, prevNetCents: kpiOut(pick(prev, false)).netCents + kpiOut(pick(prev, true)).netCents },
+        online: online ? onlineOut(online, pick(f.kpi, true), pick(prev, true), f) : null,
         byDay: fillDays(f.byDay || [], fromYmd, toYmd),
         heat: heatOut(f.heat || []),
         methods,
@@ -251,7 +383,7 @@ function shape({ facet, prev, reservations, categories, branchNames, newMembers,
         items,
         categories: [...byCategory.values()].sort((a, b) => b.totalCents - a.totalCents),
         staff: (f.staff || []).map((r) => ({ id: r._id ? String(r._id) : null, name: r._id ? r.name || "—" : "Sin dato", ...kpiOut(r) })),
-        branches: (f.branches || []).map((r) => ({ id: String(r._id), name: branchNames.get(String(r._id)) || "Local", tickets: r.tickets, netCents: r.netCents, tipsCents: r.tipsCents, guests: r.guests }))
+        branches: (f.branches || []).map((r) => ({ id: String(r._id), name: branchNames.get(String(r._id)) || "Local", tickets: r.tickets, netCents: r.netCents, tipsCents: r.tipsCents, guests: r.guests, onlineOrders: r.onlineOrders || 0, onlineCents: r.onlineCents || 0 }))
             .sort((a, b) => b.netCents - a.netCents),
         duration: bucketsOut(f.duration || [], "duration"),
         party: bucketsOut(f.party || [], "party"),
@@ -297,11 +429,13 @@ metricsRouter.get("/admin/metrics", ...ownerGuards, metricsLimiter, async (req, 
         if (!range.from || !range.to || !prevRange.from) return res.status(400).json({ code: "VALIDATION_ERROR" })
 
         const club = (req.restaurant.modules || []).includes("fidelizacion")
-        const [[facet], prev, reservations, newMembers] = await Promise.all([
+        const withOnline = !!OnlineOrder && (req.restaurant.modules || []).includes("pedidos_online")
+        const [[facet], prev, reservations, newMembers, onlineRows] = await Promise.all([
             Sale.aggregate(salesPipeline(range, tz)).option({ maxTimeMS: 20_000 }),
             Sale.aggregate(kpiPipeline(prevRange)).option({ maxTimeMS: 20_000 }),
             Reservation.aggregate(reservationsPipeline(range)).option({ maxTimeMS: 10_000 }),
             club ? Customer.countDocuments({ "club.joined": true, "club.joinedAt": { $gte: range.from, $lt: range.to } }) : 0,
+            withOnline ? OnlineOrder.aggregate(onlinePipeline(range)).option({ maxTimeMS: 10_000 }) : null,
         ])
 
         // Categoría de cada plato vendido (de la carta actual; un plato borrado queda "Sin categoría")
@@ -316,7 +450,7 @@ metricsRouter.get("/admin/metrics", ...ownerGuards, metricsLimiter, async (req, 
 
         return res.status(200).json({
             ...shape({
-                facet, prev, reservations, categories, newMembers, fromYmd, toYmd, prevFrom, prevTo, tz, club,
+                facet, prev, reservations, categories, newMembers, fromYmd, toYmd, prevFrom, prevTo, tz, club, online: onlineRows?.[0] || null,
                 branch: picked?._id, branchNames: new Map(branches.map((b) => [String(b._id), b.name])),
             }),
             branchList: branches.map((b) => ({ id: String(b._id), name: b.name, active: b.status === "active" })),
@@ -328,4 +462,4 @@ metricsRouter.get("/admin/metrics", ...ownerGuards, metricsLimiter, async (req, 
 })
 
 module.exports = metricsRouter
-module.exports.internals = { salesPipeline, kpiPipeline, reservationsPipeline, shape, fillDays, kpiOut }
+module.exports.internals = { salesPipeline, kpiPipeline, reservationsPipeline, onlinePipeline, shape, fillDays, kpiOut }

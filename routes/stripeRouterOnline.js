@@ -117,6 +117,8 @@ const checkoutSchema = z.strictObject({
         city: text(LIMITS.city, 2), postalCode: text(LIMITS.postal).optional().default(""), notes: text(LIMITS.note).optional().default(""),
     }).nullable().optional(),
     notes: text(LIMITS.note).optional().default(""),
+    // Ubicación del móvil (solo para envíos con zona): la valida y compara el servidor
+    location: online.locationSchema.optional(),
     discount: z.discriminatedUnion("kind", [
         z.strictObject({ kind: z.literal("points") }),
         z.strictObject({ kind: z.literal("coupon"), couponId: z.string().regex(OBJECT_ID) }),
@@ -152,6 +154,10 @@ stripeRouterOnline.post("/online/checkout", checkoutLimiter, online.needsOnline,
         if (ctx.busy) return res.status(409).json({ code: "ORDERING_BUSY" })
         const gross = ctx.priced.subtotal
         if (gross + ctx.fee < ctx.cfg.minOrderCents) return res.status(409).json({ code: "MIN_ORDER", minOrderCents: ctx.cfg.minOrderCents })
+        // Zona de envío: fuera del radio, sin ubicación o muy imprecisa (si el dueño no lo permite)
+        if (ctx.delivery && !ctx.delivery.allowed) {
+            return res.status(409).json({ code: ctx.delivery.reason || "OUT_OF_RANGE", radiusKm: ctx.delivery.radiusKm, distanceKm: ctx.delivery.distanceKm })
+        }
 
         // Muchos pedidos sin pagar o sin responder con el mismo mail: alguien probando tarjetas
         const recent = await OnlineOrder.countDocuments({ tenantId: tenant._id, "customer.email": d.customer.email, status: { $in: ["draft", "pending"] }, createdAt: { $gt: new Date(Date.now() - 30 * 60_000) } })
@@ -188,7 +194,7 @@ stripeRouterOnline.post("/online/checkout", checkoutLimiter, online.needsOnline,
                     name: d.customer.name, email: d.customer.email, phone: d.customer.phone,
                     uid: req.user?.uid || null, customerId: member?.customerId || null, clubMember: !!member,
                 },
-                delivery: d.channel === "delivery" ? d.delivery : null, notes: d.notes,
+                delivery: d.channel === "delivery" ? { ...d.delivery, geo: ctx.delivery ? (ctx.delivery.geo || { verified: false }) : null } : null, notes: d.notes,
                 cart: d.cart, lines: ctx.priced.lines, currency,
                 subtotalCents: gross, deliveryFeeCents: ctx.fee, discountCents, totalCents: total,
                 discount: discount ? { kind: discount.kind, couponId: discount.couponId || null, points: discount.points || 0, label: discount.label, released: false } : null,
@@ -217,6 +223,8 @@ stripeRouterOnline.post("/online/checkout", checkoutLimiter, online.needsOnline,
             pi = await stripe().paymentIntents.create({
                 amount: total, currency: currency.toLowerCase(), capture_method: "manual",
                 automatic_payment_methods: { enabled: true },
+                // Link (la casilla "guardar mis datos") se apaga en el Dashboard de Stripe: el PaymentIntent
+                // tiene que ofrecer los mismos métodos que el formulario del front, que ya no lo excluye
                 receipt_email: d.customer.email,
                 description: `Pedido online #${order.code} · ${ctx.branch.name}`.slice(0, 200),
                 metadata: meta,
