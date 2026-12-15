@@ -12,7 +12,7 @@
 //   on_route → salió el repartidor (con el PIN)
 //   near     → está llegando
 //   absent   → pasó y no había nadie: hora, PIN y teléfono del local
-//   pickup   → lo puedes retirar en el local con tu PIN
+//   pickup   → lo puedes retirar en el local (sin PIN: firma la caja)
 //   delivered→ entregado (en mano, recepción, puerta o a quién)
 //
 // Seguridad: la dirección sale SIEMPRE del pedido guardado (validada al pagar
@@ -146,7 +146,7 @@ const KINDS = {
         title: "Pásalo a buscar",
         intro: [
             `Tu pedido te espera en <b>${escapeHtml(oneLine(b?.name, 80))}</b>${b?.address?.street ? ` (${escapeHtml(oneLine(b.address.street, 120))})` : ""}.`,
-            pinLine(x.pin).replace("al repartidor solo cuando tengas el pedido", "en el mostrador para retirarlo"),
+            `En el mostrador di tu nombre o el número <b>#${escapeHtml(oneLine(o.code, 12))}</b>.`,
             x.localPhone ? `Teléfono del local: <b>${escapeHtml(oneLine(x.localPhone, 30))}</b>.` : "",
         ].filter(Boolean),
         button: "Ver el estado del pedido",

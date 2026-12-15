@@ -11,7 +11,10 @@
 //     POST /driver/deliveries/:id/phone     teléfono del cliente (queda registrado)
 //     POST /driver/deliveries/:id/photo-signature   subida firmada de la foto (privada)
 //     POST /driver/deliveries/:id/deliver   entrega con el PIN del cliente (+ foto)
-//     POST /driver/deliveries/:id/absent    "No había nadie" → vuelve al encargado
+//     POST /driver/deliveries/:id/absent    "No había nadie" (queda registrada la visita, con foto)
+//     POST /driver/deliveries/:id/retry     vuelve a intentar él mismo (sin que la caja lo reasigne)
+//     POST /driver/deliveries/:id/evidence  suma una foto de respaldo
+//     POST /driver/deliveries/:id/return    lo deja en el local (firma con su clave): se desliga
 //     POST /driver/deliveries/:id/defer     "Dejar para el final"
 //     POST /driver/deliveries/:id/incident  incidencia (no responde, dirección, dañado…)
 //     POST /driver/emergency                botón de emergencia (si el dueño lo activa)
@@ -66,8 +69,8 @@ const mails = require("./contactRouterOnline")
 const MODULES = ["delivery", "pedidos_online"]
 const OBJECT_ID = /^[a-f0-9]{24}$/i
 const DESK_ROLES = ["caja", "encargado", "admin"]
-// Asignar o quitar repartidor: cualquiera de la caja. Decidir qué pasa con un envío fallido
-// (nuevo intento, retiro, no entregado) y autorizar sin PIN: solo encargado o dueño.
+// Asignar o quitar repartidor y pasar a retiro en el local: cualquiera de la caja.
+// Nuevo intento, no entregado y autorizar sin PIN: solo encargado o dueño.
 const ASSIGN_ROLES = DESK_ROLES
 const MANAGER_ROLES = ["encargado", "admin"]
 const DAY = 24 * 3600e3
@@ -127,7 +130,7 @@ const samePin = (a, b) => {
 async function loadDeliverySettings(tenantId) {
     const s = await DeliverySettings.findOne({ tenantId }).lean()
     return {
-        maxActive: s?.maxActive ?? 3, acceptRadiusM: s?.acceptRadiusM ?? 300,
+        maxActive: s?.maxActive ?? 5, acceptRadiusM: s?.acceptRadiusM ?? 300,
         features: { checklist: false, route: true, nearNotice: false, emergency: false, tracking: true, liveMap: false, ...(s?.features || {}) },
         phones: (s?.phones || []).map((p) => ({ branchId: String(p.branchId), phone: p.phone || "" })),
     }
@@ -160,7 +163,7 @@ async function onAccepted(order) {
 const hasActive = async (orderId) => OBJECT_ID.test(String(orderId)) && !!(await Delivery.exists({ orderId: oid(orderId), status: { $in: ACTIVE } }))
 
 // Para la pantalla de estado del cliente (ya validado su token)
-const PUBLIC = { waiting: "preparing", assigned: "preparing", accepted: "preparing", on_route: "on_route", absent: "absent", pickup: "pickup", delivered: "delivered", failed: "failed", cancelled: "cancelled" }
+const PUBLIC = { waiting: "preparing", assigned: "preparing", accepted: "preparing", on_route: "on_route", absent: "absent", returned: "returned", pickup: "pickup", delivered: "delivered", failed: "failed", cancelled: "cancelled" }
 async function publicFor(order) {
     const d = await Delivery.findOne({ orderId: order._id, tenantId: order.tenantId }).select("+pin.enc").lean()
     if (!d) return null
@@ -186,15 +189,38 @@ async function publicFor(order) {
     }
     return {
         status, map,
-        pin: ["delivered", "failed", "cancelled"].includes(d.status) ? null : decryptPin(d.pin?.enc),
-        pinUsed: d.status === "delivered" && !d.outcome?.authorizedBy,
+        // En retiro por el local no hace falta el PIN (firma la caja): no se muestra
+        pin: ["delivered", "failed", "cancelled", "pickup"].includes(d.status) ? null : decryptPin(d.pin?.enc),
+        pinUsed: d.status === "delivered" && !d.outcome?.authorizedBy && d.outcome?.place !== "local",
         driverName: d.driver?.name ? String(d.driver.name).split(" ")[0] : null,
         driverKm, driverAt,
         pickedUpAt: d.times?.pickedUpAt || null, absentAt: d.absent?.at || null, deliveredAt: d.times?.deliveredAt || null,
         place: d.outcome?.place || null, receiverName: d.outcome?.place === "other" ? d.outcome.receiverName : "",
         hasPhoto: !!(d.photo?.publicId && !d.photo.deletedAt),
-        localPhone: ["absent", "pickup", "failed"].includes(d.status) ? phoneFor(settings, d.branchId) : "",
+        // Todas las fotos del reparto (entrega, visita sin nadie, incidencias) mientras no se borren
+        photos: photoList(d),
+        localPhone: ["absent", "returned", "pickup", "failed"].includes(d.status) ? phoneFor(settings, d.branchId) : "",
+        visits: (d.visits || []).length,
     }
+}
+const INCIDENT_LABEL = { no_responde: "El cliente no responde", direccion: "Dirección incorrecta", danado: "Pedido dañado", otro: "Incidencia", emergencia: "Emergencia" }
+const alive = (p) => !!(p?.publicId && !p.deletedAt && new Date(p.expiresAt) > new Date())
+// Todas las fotos del reparto, en el orden en que se sacaron
+function photoList(d) {
+    const out = []
+    const add = (kind, id, label, p) => { if (alive(p)) out.push({ kind, id, label, at: p.at, expiresAt: p.expiresAt }) }
+    ;(d.visits || []).forEach((v, n) => add("visit", String(v._id), `Visita ${n + 1} · no había nadie`, v.photo))
+    add("absent", null, "Visita · no había nadie", d.absent?.photo) // registros anteriores a las visitas múltiples
+    for (const e of d.evidence || []) add("evidence", String(e._id), e.note ? `Foto · ${e.note}` : "Foto del repartidor", e.photo)
+    for (const i of d.incidents || []) add("incident", String(i._id), `Foto · ${INCIDENT_LABEL[i.kind] || "Incidencia"}`, i.photo)
+    add("delivery", null, "Foto de la entrega", d.photo)
+    return out.sort((a, b) => new Date(a.at) - new Date(b.at))
+}
+const PHOTO_KINDS = ["delivery", "visit", "evidence", "incident", "absent"]
+const PHOTO_FIELDS = "photo absent.photo incidents visits evidence"
+const pickPhoto = (d, kind, id) => {
+    const inList = (list) => (list || []).find((x) => String(x._id) === id)?.photo
+    return kind === "delivery" ? d.photo : kind === "absent" ? d.absent?.photo : kind === "visit" ? inList(d.visits) : kind === "evidence" ? inList(d.evidence) : inList(d.incidents)
 }
 
 // Para la bandeja de caja: el reparto de cada envío
@@ -209,15 +235,18 @@ function deskOut(d) {
         driver: d.driver?.id ? { id: String(d.driver.id), name: d.driver.name } : null,
         times: d.times || {}, pinLocked: !!d.pin?.locked, pinAttempts: d.pin?.attempts || 0,
         place: d.outcome?.place || null, receiverName: d.outcome?.receiverName || "", authorizedBy: d.outcome?.authorizedBy?.name || null,
-        absent: d.absent?.at ? { at: d.absent.at, note: d.absent.note || "", hasPhoto: !!(d.absent.photo?.publicId && !d.absent.photo.deletedAt) } : null,
+        absent: d.absent?.at ? { at: d.absent.at, note: d.absent.note || "", hasPhoto: false } : null,
+        visits: (d.visits || []).map((v) => ({ at: v.at, note: v.note || "" })),
+        returned: d.returned?.at ? { at: d.returned.at, by: d.returned.by?.name || "", note: d.returned.note || "" } : null,
         hasPhoto: !!(d.photo?.publicId && !d.photo.deletedAt),
         incidents: (d.incidents || []).map((i) => ({ id: String(i._id), kind: i.kind, note: i.note, at: i.at, seen: !!i.seen, hasPhoto: !!(i.photo?.publicId && !i.photo.deletedAt) })),
+        photos: photoList(d),
     }
 }
 // Cuántos repartos piden atención en el local (suma al número de la caja)
 async function attentionCount(sc) {
     const [deliveries, emergencies] = await Promise.all([
-        Delivery.countDocuments({ ...sc, $or: [{ status: "absent" }, { status: "on_route", "pin.locked": true }, { incidents: { $elemMatch: { seen: false } } }] }),
+        Delivery.countDocuments({ ...sc, $or: [{ status: { $in: ["absent", "returned"] } }, { status: "on_route", "pin.locked": true }, { incidents: { $elemMatch: { seen: false } } }] }),
         DriverState.countDocuments({ ...sc, "emergency.seen": false }),
     ])
     return deliveries + emergencies
@@ -254,7 +283,10 @@ function driverOut(d, o) {
     return {
         id: String(d._id), code: d.code, status: d.status, sequence: d.sequence, attempt: d.attempt,
         pinLocked: !!d.pin?.locked, pinLeft: Math.max(0, PIN_MAX_ATTEMPTS - (d.pin?.attempts || 0)),
-        times: d.times || {}, checklistOk: !!d.checklistOk,
+        times: d.times || {}, checklistOk: !!d.checklistOk, deferredAt: d.times?.deferredAt || null,
+        readyAt: o?.readyMarkedAt || o?.readyAt || null,
+        absentAt: d.status === "absent" ? d.absent?.at || null : null, visits: (d.visits || []).length,
+        photos: photoList(d).length,
         customerName: String(o?.customer?.name || "").split(" ")[0],
         address: o?.delivery ? { street: o.delivery.street, floor: o.delivery.floor || "", city: o.delivery.city, postalCode: o.delivery.postalCode || "", notes: o.delivery.notes || "" } : null,
         point: o?.delivery?.geo?.lat != null ? { lat: o.delivery.geo.lat, lng: o.delivery.geo.lng, verified: !!o.delivery.geo.verified } : null,
@@ -267,13 +299,15 @@ function driverOut(d, o) {
 driverRouter.get("/driver/me", ...driverGuards, async (req, res) => {
     try {
         const r = req.driver
+        // Latido: la pantalla del repartidor pregunta cada 10 s. Sin latido, pasa a "fuera" (ver staleDrivers)
+        await DriverState.updateOne({ tenantId: r.tenantId, employeeId: r.id }, { $set: { lastSeenAt: new Date() } })
         const [state, settings, list, today] = await Promise.all([
             DriverState.findOne({ tenantId: r.tenantId, employeeId: r.id }).lean(),
             loadDeliverySettings(r.tenantId),
-            Delivery.find({ tenantId: r.tenantId, branchId: r.branchId, "driver.id": r.id, status: { $in: ["assigned", "accepted", "on_route"] } }).sort({ sequence: 1, createdAt: 1 }).limit(20).lean(),
-            Delivery.find({ tenantId: r.tenantId, "driver.id": r.id, status: { $in: ["delivered", "absent", "pickup", "failed"] }, updatedAt: { $gt: new Date(Date.now() - 18 * 3600e3) } }).select("code status times outcome.place absent.at").sort({ updatedAt: -1 }).limit(60).lean(),
+            Delivery.find({ tenantId: r.tenantId, branchId: r.branchId, "driver.id": r.id, status: { $in: ["assigned", "accepted", "on_route", "absent"] } }).sort({ sequence: 1, createdAt: 1 }).limit(20).lean(),
+            Delivery.find({ tenantId: r.tenantId, "driver.id": r.id, status: { $in: ["delivered", "returned", "pickup", "failed"] }, updatedAt: { $gt: new Date(Date.now() - 18 * 3600e3) } }).select("code status times outcome.place absent.at").sort({ updatedAt: -1 }).limit(60).lean(),
         ])
-        const orders = await OnlineOrder.find({ _id: { $in: list.map((d) => d.orderId) }, tenantId: r.tenantId }).select("customer.name delivery notes lines").lean()
+        const orders = await OnlineOrder.find({ _id: { $in: list.map((d) => d.orderId) }, tenantId: r.tenantId }).select("customer.name delivery notes lines readyAt readyMarkedAt").lean()
         const byId = new Map(orders.map((o) => [String(o._id), o]))
         const branchCfg = online.branchCfg(await online.loadSettings(r.tenantId), r.branchId)
         res.set("Cache-Control", "no-store")
@@ -282,7 +316,7 @@ driverRouter.get("/driver/me", ...driverGuards, async (req, res) => {
             state: { status: state?.status || "off", since: state?.since || null },
             settings: { maxActive: settings.maxActive, acceptRadiusM: branchCfg.origin ? settings.acceptRadiusM : 0, features: settings.features },
             deliveries: list.map((d) => driverOut(d, byId.get(String(d.orderId)))),
-            today: today.map((d) => ({ code: d.code, status: d.status, place: d.outcome?.place || null, at: d.times?.deliveredAt || d.absent?.at || null })),
+            today: today.map((d) => ({ code: d.code, status: d.status, place: d.outcome?.place || null, at: d.times?.deliveredAt || d.returned?.at || d.absent?.at || null })),
         })
     } catch (error) { return fail(res, "Repartidor me", error) }
 })
@@ -294,7 +328,7 @@ driverRouter.post("/driver/shift", ...driverGuards, async (req, res) => {
     if (!parsed.success) return bad(res)
     try {
         const r = req.driver
-        if (parsed.data.status === "off" && (await Delivery.exists({ tenantId: r.tenantId, "driver.id": r.id, status: { $in: ["accepted", "on_route"] } }))) return res.status(409).json({ code: "HAS_DELIVERIES" })
+        if (parsed.data.status === "off" && (await Delivery.exists({ tenantId: r.tenantId, "driver.id": r.id, status: { $in: ["accepted", "on_route", "absent"] } }))) return res.status(409).json({ code: "HAS_DELIVERIES" })
         await DriverState.updateOne(
             { tenantId: r.tenantId, employeeId: r.id },
             { $set: { branchId: r.branchId, name: r.name, status: parsed.data.status, since: new Date(), lastSeenAt: new Date(), ...(parsed.data.status === "off" ? { point: null } : {}) } },
@@ -403,7 +437,7 @@ const section = (d) => `deliveries/${String(d._id)}`
 driverRouter.post("/driver/deliveries/:id/photo-signature", photoLimiter, ...driverGuards, validId, async (req, res) => {
     try {
         if (!cloudinary.enabled()) return res.status(503).json({ code: "PHOTOS_DISABLED" })
-        const d = await Delivery.findOne(mine(req, { status: "on_route" })).select("_id").lean()
+        const d = await Delivery.findOne(mine(req, { status: { $in: ["on_route", "absent"] } })).select("_id").lean()
         if (!d) return res.status(404).json({ code: "NOT_FOUND" })
         const sig = cloudinary.privateUploadSignature(req.driver.tenantId, section(d))
         res.set("Cache-Control", "no-store")
@@ -485,14 +519,18 @@ driverRouter.post("/driver/deliveries/:id/absent", photoLimiter, ...driverGuards
     const parsed = absentSchema.safeParse(req.body || {})
     if (!parsed.success) return bad(res)
     try {
-        const cur = await Delivery.findOne(mine(req, { status: "on_route" })).select("_id").lean()
+        const cur = await Delivery.findOne(mine(req, { status: "on_route" })).select("_id visits").lean()
         if (!cur) return res.status(404).json({ code: "NOT_FOUND" })
+        if ((cur.visits || []).length >= 10) return res.status(409).json({ code: "TOO_MANY_VISITS" })
         const ph = await checkPhoto(req.driver.tenantId, cur, parsed.data.photoId)
         if (ph.error) return res.status(400).json({ code: ph.error })
         const now = new Date()
         const d = await Delivery.findOneAndUpdate(
             mine(req, { status: "on_route" }),
-            { $set: { status: "absent", "times.absentAt": now, driverPoint: null, absent: { at: now, note: parsed.data.note, point: pointOut(parsed.data.point), photo: ph.photo } }, $push: { events: { type: "absent", at: now, note: req.driver.name } } },
+            {
+                $set: { status: "absent", "times.absentAt": now, driverPoint: null, absent: { at: now, note: parsed.data.note, point: pointOut(parsed.data.point), photo: null } },
+                $push: { visits: { at: now, note: parsed.data.note, point: pointOut(parsed.data.point), photo: ph.photo }, events: { type: "absent", at: now, note: req.driver.name } },
+            },
             { returnDocument: "after" }
         ).select("+pin.enc").lean()
         if (!d) return res.status(409).json({ code: "DELIVERY_CHANGED" })
@@ -503,12 +541,86 @@ driverRouter.post("/driver/deliveries/:id/absent", photoLimiter, ...driverGuards
     } catch (error) { return fail(res, "Repartidor ausente", error) }
 })
 
+// Volver a intentar: el repartidor mismo, sin que la caja lo reasigne
+driverRouter.post("/driver/deliveries/:id/retry", ...driverGuards, validId, async (req, res) => {
+    try {
+        const now = new Date()
+        const d = await Delivery.findOneAndUpdate(
+            mine(req, { status: "absent", attempt: { $lt: 10 } }),
+            { $set: { status: "on_route", "times.nearAt": null }, $inc: { attempt: 1 }, $push: { events: { type: "driver_retry", at: now, note: req.driver.name } } },
+            { returnDocument: "after" }
+        ).lean()
+        if (!d) return res.status(409).json({ code: "DELIVERY_CHANGED" })
+        return res.status(200).json({ ok: true })
+    } catch (error) { return fail(res, "Repartidor reintento", error) }
+})
+
+// Foto de respaldo en cualquier momento del reparto (también después de "no había nadie")
+const evidenceSchema = z.strictObject({ photoId: z.string().max(200).regex(/^[a-z0-9/_-]+$/i), note: text(80).optional().default(""), point: pointSchema.optional() })
+driverRouter.post("/driver/deliveries/:id/evidence", photoLimiter, ...driverGuards, validId, async (req, res) => {
+    const parsed = evidenceSchema.safeParse(req.body)
+    if (!parsed.success) return bad(res)
+    try {
+        const cur = await Delivery.findOne(mine(req, { status: { $in: ["on_route", "absent"] } })).select("_id evidence").lean()
+        if (!cur) return res.status(404).json({ code: "NOT_FOUND" })
+        if ((cur.evidence || []).length >= 20) return res.status(409).json({ code: "TOO_MANY_PHOTOS" })
+        const ph = await checkPhoto(req.driver.tenantId, cur, parsed.data.photoId)
+        if (ph.error || !ph.photo) return res.status(400).json({ code: ph.error || "IMAGE_INVALID" })
+        await Delivery.updateOne({ _id: cur._id }, { $push: { evidence: { at: new Date(), note: parsed.data.note, point: pointOut(parsed.data.point), photo: ph.photo } } })
+        await addEvent(cur._id, "evidence", req.driver.name)
+        return res.status(200).json({ ok: true })
+    } catch (error) { return fail(res, "Repartidor foto de respaldo", error) }
+})
+
+// Lo deja en el local: en el local (GPS si el dueño cargó la ubicación) y con su clave. Se desliga.
+const returnSchema = z.strictObject({ pin: pinSchema, note: text(200).optional().default(""), point: pointSchema.optional() })
+driverRouter.post("/driver/deliveries/:id/return", pinLimiter, ...driverGuards, validId, async (req, res) => {
+    const parsed = returnSchema.safeParse(req.body)
+    if (!parsed.success) return bad(res)
+    try {
+        const r = req.driver
+        const check = await checkEmployeePin(r.id, r.tenantId, parsed.data.pin)
+        if (!check.ok) return res.status(check.status).json(check.body)
+        const settings = await loadDeliverySettings(r.tenantId)
+        const origin = online.branchCfg(await online.loadSettings(r.tenantId), r.branchId).origin
+        if (origin && settings.acceptRadiusM > 0) {
+            const p = parsed.data.point
+            if (!p) return res.status(409).json({ code: "LOCATION_REQUIRED" })
+            const m = online.haversineKm(origin, p) * 1000
+            if (m > settings.acceptRadiusM + Math.min(p.accuracy, 150)) return res.status(409).json({ code: "NOT_AT_LOCAL", distanceM: Math.round(m) })
+        }
+        const now = new Date()
+        const d = await Delivery.findOneAndUpdate(
+            mine(req, { status: { $in: ["absent", "on_route"] } }),
+            { $set: { status: "returned", driverPoint: null, returned: { at: now, by: me(req), note: parsed.data.note, point: pointOut(parsed.data.point) } }, $push: { events: { type: "returned", at: now, note: `${r.name}${parsed.data.note ? ` · ${parsed.data.note}` : ""}` } } },
+            { returnDocument: "after" }
+        ).lean()
+        if (!d) return res.status(409).json({ code: "DELIVERY_CHANGED" })
+        await clearDriverPoint(d.tenantId, r.id)
+        return res.status(200).json({ ok: true })
+    } catch (error) { return fail(res, "Repartidor deja en el local", error) }
+})
+
+// Orden en que el repartidor va a entregar (lo arma su pantalla: por cercanía o por hora).
+// Sirve para el mapa del cliente: solo el próximo pedido ve al repartidor.
+driverRouter.post("/driver/sequence", byKey(30, 60_000, byUser), ...driverGuards, async (req, res) => {
+    const parsed = z.strictObject({ ids: z.array(z.string().regex(OBJECT_ID)).min(1).max(12) }).safeParse(req.body)
+    if (!parsed.success || new Set(parsed.data.ids).size !== parsed.data.ids.length) return bad(res)
+    try {
+        const r = req.driver
+        await Delivery.bulkWrite(parsed.data.ids.map((id, i) => ({
+            updateOne: { filter: { _id: oid(id), tenantId: r.tenantId, branchId: r.branchId, "driver.id": r.id, status: { $in: ["accepted", "on_route"] } }, update: { $set: { sequence: i + 1 } } },
+        })))
+        return res.status(200).json({ ok: true })
+    } catch (error) { return fail(res, "Repartidor orden", error) }
+})
+
 // Dejar para el final de su ruta
 driverRouter.post("/driver/deliveries/:id/defer", ...driverGuards, validId, async (req, res) => {
     try {
         const r = req.driver
         const last = await Delivery.findOne({ tenantId: r.tenantId, "driver.id": r.id, status: { $in: ["accepted", "on_route"] } }).sort({ sequence: -1 }).select("sequence").lean()
-        const d = await Delivery.findOneAndUpdate(mine(req, { status: { $in: ["accepted", "on_route"] } }), { $set: { sequence: (last?.sequence || 0) + 1 }, $push: { events: { type: "deferred", at: new Date(), note: r.name } } }, { returnDocument: "after" }).lean()
+        const d = await Delivery.findOneAndUpdate(mine(req, { status: { $in: ["accepted", "on_route"] } }), { $set: { sequence: (last?.sequence || 0) + 1, "times.deferredAt": new Date() }, $push: { events: { type: "deferred", at: new Date(), note: r.name } } }, { returnDocument: "after" }).lean()
         if (!d) return res.status(404).json({ code: "NOT_FOUND" })
         return res.status(200).json({ ok: true })
     } catch (error) { return fail(res, "Repartidor dejar al final", error) }
@@ -521,7 +633,7 @@ driverRouter.post("/driver/deliveries/:id/incident", photoLimiter, ...driverGuar
     const parsed = incidentSchema.safeParse(req.body)
     if (!parsed.success) return bad(res)
     try {
-        const cur = await Delivery.findOne(mine(req, { status: { $in: ["accepted", "on_route"] } })).select("_id incidents").lean()
+        const cur = await Delivery.findOne(mine(req, { status: { $in: ["accepted", "on_route", "absent"] } })).select("_id incidents").lean()
         if (!cur) return res.status(404).json({ code: "NOT_FOUND" })
         if ((cur.incidents || []).length >= 20) return res.status(409).json({ code: "TOO_MANY_INCIDENTS" })
         const ph = await checkPhoto(req.driver.tenantId, cur, parsed.data.photoId)
@@ -569,10 +681,11 @@ const deskFind = (req, extra = {}) => ({ _id: req.params.id, ...sc(req), ...extr
 driverRouter.get("/device/delivery/drivers", ...desk, async (req, res) => {
     try {
         const s = sc(req)
+        await staleDrivers(s)
         const [emps, states, busy, settings] = await Promise.all([
             Employee.find({ tenantId: s.tenantId, role: "repartidor", active: true, branchIds: s.branchId }).select("name branchIds").sort({ name: 1 }).limit(100).lean(),
             DriverState.find({ tenantId: s.tenantId, branchId: s.branchId }).lean(),
-            Delivery.find({ ...s, status: { $in: ["assigned", "accepted", "on_route"] } }).select("driver.id status").limit(600).lean(),
+            Delivery.find({ ...s, status: { $in: ["assigned", "accepted", "on_route", "absent"] } }).select("driver.id status").limit(600).lean(),
             loadDeliverySettings(s.tenantId),
         ])
         const st = new Map(states.map((x) => [String(x.employeeId), x]))
@@ -589,6 +702,7 @@ driverRouter.get("/device/delivery/drivers", ...desk, async (req, res) => {
                 const x = st.get(String(e._id))
                 return {
                     id: String(e._id), name: e.name, status: x?.status || "off", lastSeenAt: x?.lastSeenAt || null,
+                    online: !!x?.lastSeenAt && Date.now() - new Date(x.lastSeenAt).getTime() < STALE_MS,
                     active: n.get(String(e._id))?.n || 0, onRoute: n.get(String(e._id))?.onRoute || 0,
                     emergency: x?.emergency?.at && !x.emergency.seen ? { at: x.emergency.at, point: x.emergency.point ? { lat: x.emergency.point.lat, lng: x.emergency.point.lng } : null } : null,
                 }
@@ -607,15 +721,29 @@ driverRouter.post("/device/delivery/:id/assign", ...desk, validId, async (req, r
         const s = sc(req)
         const emp = await Employee.findOne({ _id: parsed.data.driverId, tenantId: s.tenantId, role: "repartidor", active: true, branchIds: s.branchId }).select("name branchIds").lean()
         if (!emp || (emp.branchIds || []).length !== 1) return res.status(404).json({ code: "DRIVER_NOT_FOUND" })
-        const state = await DriverState.findOne({ tenantId: s.tenantId, employeeId: emp._id }).select("status").lean()
+        await staleDrivers(s)
+        const state = await DriverState.findOne({ tenantId: s.tenantId, employeeId: emp._id }).select("status lastSeenAt").lean()
         if (state?.status !== "available") return res.status(409).json({ code: "DRIVER_NOT_AVAILABLE" })
+        // Disponible pero sin señal (lleva pedidos y no responde): no se le suma otro
+        if (!state.lastSeenAt || Date.now() - new Date(state.lastSeenAt).getTime() >= STALE_MS) return res.status(409).json({ code: "DRIVER_OFFLINE" })
         const settings = await loadDeliverySettings(s.tenantId)
-        const load = await Delivery.countDocuments({ ...s, "driver.id": emp._id, status: { $in: ["assigned", "accepted", "on_route"] } })
+        const load = await Delivery.countDocuments({ ...s, "driver.id": emp._id, status: { $in: ["assigned", "accepted", "on_route", "absent"] } })
         if (load >= settings.maxActive) return res.status(409).json({ code: "DRIVER_FULL", maxActive: settings.maxActive })
         const now = new Date()
+        // También un pedido que volvió al local: se le da otra vuelta con otro (o el mismo) repartidor
+        const cur = await Delivery.findOne(deskFind(req, { status: { $in: ["waiting", "assigned", "returned"] } })).select("status").lean()
+        if (!cur) return res.status(409).json({ code: "DELIVERY_CHANGED" })
+        const again = cur.status === "returned"
         const d = await Delivery.findOneAndUpdate(
-            deskFind(req, { status: { $in: ["waiting", "assigned"] } }),
-            { $set: { status: "assigned", driver: { id: emp._id, name: emp.name }, assignedBy: staffWho(req), "times.assignedAt": now, sequence: load + 1 }, $push: { events: { type: "assigned", at: now, note: `${emp.name} · ${req.staff.name}` } } },
+            deskFind(req, { status: cur.status }),
+            {
+                $set: {
+                    status: "assigned", driver: { id: emp._id, name: emp.name }, assignedBy: staffWho(req), "times.assignedAt": now, sequence: load + 1,
+                    ...(again ? { "times.pickedUpAt": null, "times.nearAt": null, "times.deferredAt": null, "times.acceptedAt": null } : {}),
+                },
+                ...(again ? { $inc: { attempt: 1 } } : {}),
+                $push: { events: { type: again ? "reassigned" : "assigned", at: now, note: `${emp.name} · ${req.staff.name}` } },
+            },
             { returnDocument: "after" }
         ).lean()
         if (!d) return res.status(409).json({ code: "DELIVERY_CHANGED" })
@@ -643,7 +771,7 @@ driverRouter.post("/device/delivery/:id/retry", ...desk, validId, async (req, re
     try {
         if (!(await staffPin(req, res, parsed.data.pin, MANAGER_ROLES))) return
         const d = await Delivery.findOneAndUpdate(
-            deskFind(req, { status: "absent", attempt: { $lt: 10 } }),
+            deskFind(req, { status: { $in: ["absent", "returned"] }, attempt: { $lt: 10 } }),
             { $set: { status: "waiting", driver: null, "times.pickedUpAt": null, "times.nearAt": null }, $inc: { attempt: 1 }, $push: { events: { type: "retry", at: new Date(), note: req.staff.name } } },
             { returnDocument: "after" }
         ).lean()
@@ -652,49 +780,45 @@ driverRouter.post("/device/delivery/:id/retry", ...desk, validId, async (req, re
     } catch (error) { return fail(res, "Reparto reintento", error) }
 })
 
-// El cliente lo pasa a buscar por el local (con el mismo PIN)
+// El cliente lo pasa a buscar por el local (con el mismo PIN). Lo puede marcar cualquiera de la caja.
 driverRouter.post("/device/delivery/:id/pickup", ...desk, validId, async (req, res) => {
     const parsed = pinOnly.safeParse(req.body)
     if (!parsed.success) return bad(res)
     try {
-        if (!(await staffPin(req, res, parsed.data.pin, MANAGER_ROLES))) return
+        if (!(await staffPin(req, res, parsed.data.pin, DESK_ROLES))) return
         const d = await Delivery.findOneAndUpdate(
-            deskFind(req, { status: { $in: ["absent", "waiting"] } }),
+            deskFind(req, { status: { $in: ["absent", "returned", "waiting"] } }),
             { $set: { status: "pickup", driver: null }, $push: { events: { type: "to_pickup", at: new Date(), note: req.staff.name } } },
             { returnDocument: "after" }
         ).select("+pin.enc").lean()
         if (!d) return res.status(409).json({ code: "DELIVERY_CHANGED" })
         const settings = await loadDeliverySettings(d.tenantId)
-        mailOrder(d, "pickup", { pin: decryptPin(d.pin?.enc), localPhone: phoneFor(settings, d.branchId) })
+        mailOrder(d, "pickup", { localPhone: phoneFor(settings, d.branchId) })
         return res.status(200).json({ delivery: deskOut(d) })
     } catch (error) { return fail(res, "Reparto a retiro", error) }
 })
 
 // Caja lo entrega en el local: PIN del cliente (5 intentos) + clave de quien entrega
-const handoverSchema = z.strictObject({ customerPin: customerPinSchema, pin: pinSchema })
+// Entrega en el local de un envío que no se pudo entregar: SIN el PIN del cliente.
+// El cliente pidió envío y no estaba: no se lo expone a buscar un PIN en el mostrador.
+// Firma quien entrega (caja, encargado o dueño) con su clave; queda quién y a quién.
+const handoverSchema = z.strictObject({ pin: pinSchema, receiverName: text(80).optional().default("") })
 driverRouter.post("/device/delivery/:id/handover", ...desk, validId, async (req, res) => {
     const parsed = handoverSchema.safeParse(req.body)
     if (!parsed.success) return bad(res)
     try {
         if (!(await staffPin(req, res, parsed.data.pin))) return
-        const slot = await Delivery.findOneAndUpdate(
-            deskFind(req, { status: "pickup", "pin.locked": false, "pin.attempts": { $lt: PIN_MAX_ATTEMPTS } }),
-            { $inc: { "pin.attempts": 1 } },
-            { returnDocument: "after" }
-        ).select("+pin.enc").lean()
-        if (!slot) return res.status(423).json({ code: "PIN_LOCKED" })
-        if (!samePin(decryptPin(slot.pin.enc), parsed.data.customerPin)) {
-            const left = PIN_MAX_ATTEMPTS - slot.pin.attempts
-            if (left <= 0) { await Delivery.updateOne({ _id: slot._id }, { $set: { "pin.locked": true } }); return res.status(423).json({ code: "PIN_LOCKED" }) }
-            return res.status(401).json({ code: "PIN_WRONG", remaining: left })
-        }
         const now = new Date()
         const d = await Delivery.findOneAndUpdate(
             deskFind(req, { status: "pickup" }),
-            { $set: { status: "delivered", "times.deliveredAt": now, outcome: { place: "local", receiverName: "", note: "", by: staffWho(req), authorizedBy: null, at: now, point: null } }, $push: { events: { type: "delivered", at: now, note: `local · ${req.staff.name}` } } },
+            {
+                $set: { status: "delivered", "times.deliveredAt": now, driverPoint: null, outcome: { place: "local", receiverName: parsed.data.receiverName, note: "Entregado en el local con la firma de quien atendió", by: staffWho(req), authorizedBy: staffWho(req), at: now, point: null } },
+                $push: { events: { type: "delivered", at: now, note: `local · ${req.staff.name}${parsed.data.receiverName ? ` · retiró ${parsed.data.receiverName}` : ""}` } },
+            },
             { returnDocument: "after" }
         ).lean()
         if (!d) return res.status(409).json({ code: "DELIVERY_CHANGED" })
+        await audit(req, "delivery", "ok", `entregado en el local · #${d.code} · ${req.staff.name}${parsed.data.receiverName ? ` · retiró ${parsed.data.receiverName}` : ""}`).catch(() => {})
         await afterDelivered(d, req.staff.name)
         return res.status(200).json({ delivery: deskOut(d) })
     } catch (error) { return fail(res, "Reparto entrega en local", error) }
@@ -731,7 +855,7 @@ driverRouter.post("/device/delivery/:id/fail", ...desk, validId, async (req, res
         if (!(await staffPin(req, res, parsed.data.pin, MANAGER_ROLES))) return
         const now = new Date()
         const d = await Delivery.findOneAndUpdate(
-            deskFind(req, { status: { $in: ["absent", "pickup", "waiting"] } }),
+            deskFind(req, { status: { $in: ["absent", "returned", "pickup", "waiting"] } }),
             { $set: { status: "failed", driverPoint: null, "outcome.note": parsed.data.note, "outcome.at": now, "outcome.by": staffWho(req) }, $push: { events: { type: "failed", at: now, note: `${req.staff.name} · ${parsed.data.note}` } } },
             { returnDocument: "after" }
         ).lean()
@@ -756,16 +880,25 @@ driverRouter.post("/device/delivery/drivers/:id/emergency-seen", ...desk, validI
     } catch (error) { return fail(res, "Reparto emergencia vista", error) }
 })
 
+// Registro del reparto de un pedido (historial de Cobros: quién, cuándo, dónde y fotos)
+driverRouter.get("/device/delivery/by-order/:id", ...desk, validId, async (req, res) => {
+    try {
+        const d = await Delivery.findOne({ orderId: req.params.id, ...sc(req) }).lean()
+        if (!d) return res.status(404).json({ code: "NOT_FOUND" })
+        res.set("Cache-Control", "no-store")
+        return res.status(200).json({ delivery: deskOut(d), code: d.code })
+    } catch (error) { return fail(res, "Reparto registro", error) }
+})
+
 // Foto (entrega, puerta o incidencia) para la caja: la URL de Cloudinary nunca sale del servidor
-const photoQuery = z.strictObject({ kind: z.enum(["delivery", "absent", "incident"]), incident: z.string().regex(OBJECT_ID).optional() })
+const photoQuery = z.strictObject({ kind: z.enum(PHOTO_KINDS), incident: z.string().regex(OBJECT_ID).optional() })
 driverRouter.get("/device/delivery/:id/photo", ...desk, validId, async (req, res) => {
     const parsed = photoQuery.safeParse(req.query)
     if (!parsed.success) return bad(res)
     try {
-        const d = await Delivery.findOne(deskFind(req)).select("photo absent.photo incidents").lean()
+        const d = await Delivery.findOne(deskFind(req)).select(PHOTO_FIELDS).lean()
         if (!d) return res.status(404).json({ code: "NOT_FOUND" })
-        const p = parsed.data.kind === "delivery" ? d.photo : parsed.data.kind === "absent" ? d.absent?.photo : (d.incidents || []).find((i) => String(i._id) === parsed.data.incident)?.photo
-        return sendPhoto(res, p)
+        return sendPhoto(res, pickPhoto(d, parsed.data.kind, parsed.data.incident))
     } catch (error) { return fail(res, "Reparto foto", error) }
 })
 async function sendPhoto(res, p) {
@@ -777,11 +910,12 @@ async function sendPhoto(res, p) {
 
 // Cliente: la foto de su entrega (con el token del link de su pedido)
 driverRouter.post("/online/orders/:orderId/delivery-photo", byKey(20, 10 * 60_000, clientKey), async (req, res) => {
-    const parsed = z.strictObject({ token: z.string().min(20).max(100) }).safeParse(req.body)
+    const parsed = z.strictObject({ token: z.string().min(20).max(100), kind: z.enum(PHOTO_KINDS).optional().default("delivery"), incident: z.string().regex(OBJECT_ID).optional() }).safeParse(req.body)
     if (!OBJECT_ID.test(req.params.orderId || "") || !parsed.success || !online.tokenOk(req.params.orderId, parsed.data.token)) return res.status(404).json({ code: "NOT_FOUND" })
     try {
-        const d = await Delivery.findOne({ orderId: req.params.orderId, status: "delivered" }).select("photo").lean()
-        return sendPhoto(res, d?.photo)
+        // Cualquier foto de SU reparto (entrega, visita o incidencia): el token solo abre su pedido
+        const d = await Delivery.findOne({ orderId: req.params.orderId }).select(PHOTO_FIELDS).lean()
+        return sendPhoto(res, d ? pickPhoto(d, parsed.data.kind, parsed.data.incident) : null)
     } catch (error) { return fail(res, "Reparto foto cliente", error) }
 })
 
@@ -803,7 +937,7 @@ driverRouter.get("/admin/delivery/settings", ...ownerGuards, ownerModule, async 
 })
 const PHONE = /^\+?[0-9 ()-]{6,30}$/
 const settingsSchema = z.strictObject({
-    maxActive: z.number().int().min(1).max(6),
+    maxActive: z.number().int().min(1).max(12),
     acceptRadiusM: z.number().int().min(0).max(2000),
     features: z.strictObject({ checklist: z.boolean(), route: z.boolean(), nearNotice: z.boolean(), emergency: z.boolean(), tracking: z.boolean(), liveMap: z.boolean() }),
     phones: z.array(z.strictObject({ branchId: z.string().regex(OBJECT_ID), phone: z.string().trim().max(30).refine((v) => v === "" || PHONE.test(v)) })).max(40),
@@ -827,6 +961,28 @@ driverRouter.put("/admin/delivery/settings", ...ownerGuards, ownerModule, ownerS
 })
 
 // ═════════════════════════════════════════════════════════════════════════════
+//  Repartidores sin conexión → "fuera"
+// ═════════════════════════════════════════════════════════════════════════════
+// Si cerró sesión sin tocar "Fuera", se le venció la sesión o cerró la pantalla, deja de
+// latir. A los 3 min pasa a "fuera" y no se le puede asignar. Al volver, toca "Disponible".
+// Con pedidos en la mano no se lo saca (sigue siendo su responsabilidad): la caja lo ve "sin señal".
+const STALE_MS = 3 * 60_000
+async function staleDrivers(scope = {}) {
+    const now = new Date()
+    const busy = await Delivery.distinct("driver.id", { ...scope, status: { $in: ["assigned", "accepted", "on_route", "absent"] } })
+    const r = await DriverState.updateMany(
+        { ...scope, status: { $in: ["available", "paused"] }, $or: [{ lastSeenAt: { $lt: new Date(now - STALE_MS) } }, { lastSeenAt: null }], employeeId: { $nin: busy.filter(Boolean) } },
+        { $set: { status: "off", since: now, point: null } }
+    )
+    if (r.modifiedCount) console.info(`Reparto · ${r.modifiedCount} repartidores sin conexión pasaron a "fuera"`)
+    return r.modifiedCount
+}
+if (process.env.NODE_ENV !== "test") {
+    const t = setInterval(() => staleDrivers().catch((e) => console.error("Reparto · sin conexión 🔴", e?.message)), 60_000)
+    t.unref?.()
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
 //  Mails y limpieza
 // ═════════════════════════════════════════════════════════════════════════════
 async function mailOrder(d, kind, extra) {
@@ -840,20 +996,23 @@ async function mailOrder(d, kind, extra) {
 async function purgePhotos(now = new Date()) {
     if (!cloudinary.enabled()) return 0
     let n = 0
+    const old = { "photo.expiresAt": { $lt: now }, "photo.deletedAt": null }
     const list = await Delivery.find({ $or: [
         { "photo.expiresAt": { $lt: now }, "photo.deletedAt": null },
         { "absent.photo.expiresAt": { $lt: now }, "absent.photo.deletedAt": null },
-        { incidents: { $elemMatch: { "photo.expiresAt": { $lt: now }, "photo.deletedAt": null } } },
-    ] }).select("photo absent.photo incidents").limit(100).lean()
+        { incidents: { $elemMatch: old } }, { visits: { $elemMatch: old } }, { evidence: { $elemMatch: old } },
+    ] }).select(PHOTO_FIELDS).limit(100).lean()
+    const due = (p) => p?.publicId && !p.deletedAt && new Date(p.expiresAt) < now
     for (const d of list) {
+        // [ruta simple | [lista, id], publicId]
         const jobs = []
-        if (d.photo?.publicId && !d.photo.deletedAt && new Date(d.photo.expiresAt) < now) jobs.push(["photo", d.photo.publicId])
-        if (d.absent?.photo?.publicId && !d.absent.photo.deletedAt && new Date(d.absent.photo.expiresAt) < now) jobs.push(["absent.photo", d.absent.photo.publicId])
-        for (const i of d.incidents || []) if (i.photo?.publicId && !i.photo.deletedAt && new Date(i.photo.expiresAt) < now) jobs.push([`incident:${i._id}`, i.photo.publicId])
+        if (due(d.photo)) jobs.push(["photo", d.photo.publicId])
+        if (due(d.absent?.photo)) jobs.push(["absent.photo", d.absent.photo.publicId])
+        for (const list of ["incidents", "visits", "evidence"]) for (const x of d[list] || []) if (due(x.photo)) jobs.push([[list, x._id], x.photo.publicId])
         for (const [path, publicId] of jobs) {
             try {
                 await cloudinary.destroyPrivate(publicId)
-                if (path.startsWith("incident:")) await Delivery.updateOne({ _id: d._id }, { $set: { "incidents.$[i].photo.deletedAt": now } }, { arrayFilters: [{ "i._id": oid(path.slice(9)) }] })
+                if (Array.isArray(path)) await Delivery.updateOne({ _id: d._id }, { $set: { [`${path[0]}.$[x].photo.deletedAt`]: now } }, { arrayFilters: [{ "x._id": path[1] }] })
                 else await Delivery.updateOne({ _id: d._id }, { $set: { [`${path}.deletedAt`]: now } })
                 n++
             } catch (error) { console.error("Reparto · borrar foto 🔴", error?.message) }
@@ -869,4 +1028,4 @@ if (process.env.NODE_ENV !== "test") {
 
 module.exports = driverRouter
 module.exports.hooks = { onAccepted, publicFor, deskFor, hasActive, attentionCount, moduleOn }
-module.exports.internals = { encryptPin, decryptPin, samePin, purgePhotos, loadDeliverySettings }
+module.exports.internals = { encryptPin, decryptPin, samePin, purgePhotos, loadDeliverySettings, staleDrivers }

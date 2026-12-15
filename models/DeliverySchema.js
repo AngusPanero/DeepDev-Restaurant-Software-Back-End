@@ -19,8 +19,9 @@ const mongoose = require("mongoose")
 //         intento) | pickup (el cliente lo retira en el local con el mismo PIN)
 //         | failed (se cierra sin entregar).  pickup → delivered (caja, con PIN).
 // ─────────────────────────────────────────────────────────────────────────────
-const STATUSES = ["waiting", "assigned", "accepted", "on_route", "absent", "pickup", "delivered", "failed", "cancelled"]
-const ACTIVE = ["waiting", "assigned", "accepted", "on_route", "absent", "pickup"]
+// returned: el repartidor no encontró al cliente y dejó el pedido en el local (decide la caja)
+const STATUSES = ["waiting", "assigned", "accepted", "on_route", "absent", "returned", "pickup", "delivered", "failed", "cancelled"]
+const ACTIVE = ["waiting", "assigned", "accepted", "on_route", "absent", "returned", "pickup"]
 const PLACES = ["hand", "reception", "door", "other", "local"] // dónde se entregó
 const INCIDENTS = ["no_responde", "direccion", "danado", "otro", "emergencia"]
 const PHOTO_DAYS = 15
@@ -65,7 +66,7 @@ const DeliverySchema = new mongoose.Schema(
         },
 
         times: {
-            assignedAt: Date, acceptedAt: Date, pickedUpAt: Date, nearAt: Date, absentAt: Date, deliveredAt: Date,
+            assignedAt: Date, acceptedAt: Date, pickedUpAt: Date, nearAt: Date, absentAt: Date, deliveredAt: Date, deferredAt: Date,
         },
         checklistOk: { type: Boolean, default: false },
 
@@ -84,6 +85,27 @@ const DeliverySchema = new mongoose.Schema(
             note:  { type: String, maxlength: 200, default: "" },
             point: { type: PointSchema, default: null },
             photo: { type: PhotoSchema, default: null },
+        },
+        // Cada visita sin nadie (puede haber varias: el repartidor vuelve a intentar)
+        visits: {
+            type: [new mongoose.Schema({
+                at: { type: Date, default: Date.now }, note: { type: String, maxlength: 200, default: "" },
+                point: { type: PointSchema, default: null }, photo: { type: PhotoSchema, default: null },
+            }, { _id: true })],
+            default: [], validate: { validator: (v) => v.length <= 10, message: "Máximo 10 visitas" },
+        },
+        // Fotos de respaldo que suma el repartidor en cualquier momento del reparto
+        evidence: {
+            type: [new mongoose.Schema({
+                at: { type: Date, default: Date.now }, note: { type: String, maxlength: 200, default: "" },
+                point: { type: PointSchema, default: null }, photo: { type: PhotoSchema, required: true },
+            }, { _id: true })],
+            default: [], validate: { validator: (v) => v.length <= 20, message: "Máximo 20 fotos" },
+        },
+        // Lo dejó en el local (se desliga del pedido; firma con su clave)
+        returned: {
+            at: { type: Date, default: null }, by: { type: PersonSchema, default: null },
+            note: { type: String, maxlength: 200, default: "" }, point: { type: PointSchema, default: null },
         },
         incidents: {
             type: [new mongoose.Schema({
@@ -130,7 +152,7 @@ DriverStateSchema.index({ tenantId: 1, branchId: 1, status: 1 })
 const DeliverySettingsSchema = new mongoose.Schema(
     {
         tenantId: { type: mongoose.Schema.Types.ObjectId, ref: "Tenant", required: true, unique: true, immutable: true },
-        maxActive: { type: Number, min: 1, max: 6, default: 3 },        // pedidos a la vez por repartidor
+        maxActive: { type: Number, min: 1, max: 12, default: 5 },       // pedidos a la vez por repartidor (lo elige el dueño)
         acceptRadiusM: { type: Number, min: 0, max: 2000, default: 300 }, // aceptar estando en el local (0 = no se controla)
         features: {
             checklist:  { type: Boolean, default: false }, // checklist de bultos antes de salir
