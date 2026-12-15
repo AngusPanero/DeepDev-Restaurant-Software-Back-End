@@ -138,6 +138,7 @@ const DeliverySettingsSchema = new mongoose.Schema(
             nearNotice: { type: Boolean, default: false }, // aviso al cliente "está llegando"
             emergency:  { type: Boolean, default: false }, // botón de emergencia
             tracking:   { type: Boolean, default: true },  // el cliente ve a cuánto está el repartidor
+            liveMap:    { type: Boolean, default: false }, // el cliente ve al repartidor en un mapa (solo cuando su pedido es la próxima entrega)
         },
         // Teléfono de cada local para los clientes (pedido no entregado, retiro)
         phones: {

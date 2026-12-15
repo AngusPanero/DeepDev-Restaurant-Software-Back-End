@@ -128,7 +128,7 @@ async function loadDeliverySettings(tenantId) {
     const s = await DeliverySettings.findOne({ tenantId }).lean()
     return {
         maxActive: s?.maxActive ?? 3, acceptRadiusM: s?.acceptRadiusM ?? 300,
-        features: { checklist: false, route: true, nearNotice: false, emergency: false, tracking: true, ...(s?.features || {}) },
+        features: { checklist: false, route: true, nearNotice: false, emergency: false, tracking: true, liveMap: false, ...(s?.features || {}) },
         phones: (s?.phones || []).map((p) => ({ branchId: String(p.branchId), phone: p.phone || "" })),
     }
 }
@@ -172,8 +172,20 @@ async function publicFor(order) {
         driverKm = Math.round(online.haversineKm(d.driverPoint, order.delivery.geo) * 10) / 10
         driverAt = d.driverPoint.at
     }
+    // Mapa en vivo (extra del dueño): el punto del repartidor solo si ESTE pedido es su próxima entrega.
+    // Si lleva otro antes, el cliente no ve hacia dónde va (sería ver la casa de otro cliente).
+    let map = null
+    if (status === "on_route" && settings.features.liveMap && d.driver?.id) {
+        const fresh = d.driverPoint?.at && Date.now() - new Date(d.driverPoint.at).getTime() < TRACK_FRESH_MS
+        const ahead = await Delivery.findOne({ tenantId: d.tenantId, "driver.id": d.driver.id, status: "on_route" }).sort({ sequence: 1, "times.pickedUpAt": 1 }).select("_id").lean()
+        const geo = order.delivery?.geo
+        const dest = geo?.lat != null && geo.verified ? { lat: geo.lat, lng: geo.lng } : null
+        map = String(ahead?._id) !== String(d._id)
+            ? { next: false, driver: null, dest }
+            : { next: true, dest, driver: fresh ? { lat: Math.round(d.driverPoint.lat * 1e4) / 1e4, lng: Math.round(d.driverPoint.lng * 1e4) / 1e4, at: d.driverPoint.at } : null }
+    }
     return {
-        status,
+        status, map,
         pin: ["delivered", "failed", "cancelled"].includes(d.status) ? null : decryptPin(d.pin?.enc),
         pinUsed: d.status === "delivered" && !d.outcome?.authorizedBy,
         driverName: d.driver?.name ? String(d.driver.name).split(" ")[0] : null,
@@ -793,7 +805,7 @@ const PHONE = /^\+?[0-9 ()-]{6,30}$/
 const settingsSchema = z.strictObject({
     maxActive: z.number().int().min(1).max(6),
     acceptRadiusM: z.number().int().min(0).max(2000),
-    features: z.strictObject({ checklist: z.boolean(), route: z.boolean(), nearNotice: z.boolean(), emergency: z.boolean(), tracking: z.boolean() }),
+    features: z.strictObject({ checklist: z.boolean(), route: z.boolean(), nearNotice: z.boolean(), emergency: z.boolean(), tracking: z.boolean(), liveMap: z.boolean() }),
     phones: z.array(z.strictObject({ branchId: z.string().regex(OBJECT_ID), phone: z.string().trim().max(30).refine((v) => v === "" || PHONE.test(v)) })).max(40),
 })
 driverRouter.put("/admin/delivery/settings", ...ownerGuards, ownerModule, ownerSign("delivery"), async (req, res) => {
