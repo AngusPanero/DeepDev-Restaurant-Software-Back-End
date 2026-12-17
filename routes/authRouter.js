@@ -587,6 +587,13 @@ const PROTECTED_ZONES = {
         type:   "unauthorized-superadmin-access",
         reason: "Unauthorized superadmin access attempt",
     },
+        // Sistema de Drive y reuniones (/sistema): el DUEÑO del restaurante
+    sistema: {
+        allows: (c) => c?.role === "admin" && typeof c?.tenantId === "string" && /^[a-f0-9]{24}$/i.test(c.tenantId),
+        type:   "unauthorized-sistema-access",
+        reason: "Unauthorized sistema (Drive and meetings) access attempt",
+    },
+
 };
 
 // Lo llama cada panel protegido al montar. Si el token firmado NO tiene el rol
@@ -724,11 +731,13 @@ authRouter.post("/security/verify-admin-access", adminMiddleware.zoneEntry, veri
 // Mismo circuito: sin sesión → strike a la IP; con sesión pero sin rol
 // superadmin (un cliente o un dueño que rompió el PrivateRoute) → ban + incidente.
 authRouter.post("/security/verify-superadmin-access", adminMiddleware.zoneEntry, verifyZoneAccess("superadmin"));
-
+// ─── POST /security/verify-sistema-access ───────────────────── (Sistema.tsx)
+authRouter.post("/security/verify-sistema-access", adminMiddleware.zoneEntry, verifyZoneAccess("sistema"));
 // ─── POST /security/admin-visit ───────────────────────────────── (PrivateRoute)
 // Visita a /admin sin sesión: suma un strike a la IP (10 en 1 h → bloqueo 1 h).
 // No lee la cookie, así que nunca banea una cuenta.
 authRouter.post("/security/admin-visit", adminMiddleware.zoneVisit);
+
 
 // ═══════════════════════════════════════════════════════════════════════════════
 //  CUENTA DEL USUARIO: confirmar con la contraseña, cambiarla y borrar la cuenta

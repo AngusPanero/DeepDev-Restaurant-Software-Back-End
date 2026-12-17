@@ -1018,6 +1018,119 @@ contactRouter.post("/contact", contactLimiter, async (req, res) => {
     }
 })
 
+/* ═════════════════════════════════════════════════════════════════════════════
+   ENLACE DE PAGO POR MAIL (equipos del local)
+   POST /device/payments/:paymentId/email  { email, pin }
+   Pedido por teléfono: el camarero lo carga en una mesa, genera el cobro de Stripe
+   con via "email" (stripeRouter, dura hasta 23 h) y desde acá le manda el enlace
+   al cliente. La mesa se da por pagada cuando Stripe lo confirma, como el QR.
+   Seguridad:
+   - Equipo emparejado + empleado de sala con su clave (firma quién lo mandó).
+   - El cobro se busca con el local del equipo (otro local = 404) y tiene que estar
+     pendiente y con un link de checkout.stripe.com: nunca se manda otro link.
+   - Máximo 5 envíos por cobro, 1 por minuto, y 20 por equipo cada 15 min.
+   - El mail del cliente no se guarda entero: en el registro queda enmascarado.
+   ═════════════════════════════════════════════════════════════════════════════ */
+const STRIPE_LINK = /^https:\/\/checkout\.stripe\.com\/[A-Za-z0-9/_#%=.-]+$/
+const PAY_LINK_MAX_SENDS = 5
+// deviceRouter se pide recién al usarse (evita dependencias circulares al arrancar)
+const device = () => require("./deviceRouter")
+const lazyDeviceAuth = (req, res, next) => device().deviceAuth(req, res, next)
+const lazyStaff = (roles) => (req, res, next) => device().requireStaff(roles)(req, res, next)
+const payLinkLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: true, legacyHeaders: false,
+    keyGenerator: (req) => `paylink:${req.device?._id || (typeof ipKeyGenerator === "function" ? ipKeyGenerator(clientIp(req)) : clientIp(req))}`,
+    handler: (req, res) => res.status(429).json({ code: "TOO_MANY_REQUESTS" }),
+})
+const maskEmail = (e) => { const [u, d] = e.split("@"); return `${u.slice(0, 2)}***@${d}` }
+const PAY_LINK_TEXTS = {
+    es: { label: "Pago pendiente", title: "Tu enlace de pago", subject: (r) => `Tu pago en ${r}`, text: (r) => `Te enviamos el enlace para pagar tu pedido en ${r}. El pago es seguro, con Stripe (tarjeta, Apple Pay o Google Pay).`, button: (m) => `Pagar ${m}`, expires: (w) => `El enlace vence el ${w}.`, note: "Si no hiciste este pedido, ignora este email: no se cobra nada si no pagas.", table: "Pedido", total: "Total", tip: "Propina" },
+    en: { label: "Payment pending", title: "Your payment link", subject: (r) => `Your payment at ${r}`, text: (r) => `Here is the link to pay your order at ${r}. Payment is secure, through Stripe (card, Apple Pay or Google Pay).`, button: (m) => `Pay ${m}`, expires: (w) => `The link expires on ${w}.`, note: "If you didn't place this order, ignore this email: nothing is charged unless you pay.", table: "Order", total: "Total", tip: "Tip" },
+    de: { label: "Zahlung offen", title: "Ihr Zahlungslink", subject: (r) => `Ihre Zahlung bei ${r}`, text: (r) => `Hier ist der Link, um Ihre Bestellung bei ${r} zu bezahlen. Die Zahlung ist sicher, über Stripe (Karte, Apple Pay oder Google Pay).`, button: (m) => `${m} bezahlen`, expires: (w) => `Der Link läuft am ${w} ab.`, note: "Falls Sie diese Bestellung nicht aufgegeben haben, ignorieren Sie diese E-Mail: Es wird nichts belastet.", table: "Bestellung", total: "Total", tip: "Trinkgeld" },
+}
+contactRouter.post("/device/payments/:paymentId/email", lazyDeviceAuth, lazyStaff(["camarero", "encargado", "caja", "admin"]), payLinkLimiter, async (req, res) => {
+    const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {}
+    const keys = Object.keys(body)
+    const email = singleLine(asString(body.email) ?? "").trim().toLowerCase()
+    const pin = asString(body.pin) ?? ""
+    if (!/^[a-f0-9]{24}$/i.test(req.params.paymentId || "") || keys.some((k) => !["email", "pin"].includes(k)) || !email || email.length > LIMITS.email || !EMAIL_RE.test(email) || !/^\d{4,6}$/.test(pin)) {
+        return res.status(400).json({ code: "VALIDATION_ERROR" })
+    }
+    let reserved = null
+    try {
+        const check = await device().checkEmployeePin(req.staff.id, req.device.tenantId, pin)
+        if (!check.ok) return res.status(check.status).json(check.body)
+        const Payment = require("../models/PaymentSchema")
+        const Branch = require("../models/BranchSchema")
+        const now = new Date()
+        // Reserva atómica del envío: pendiente, con link de Stripe vigente, menos de 5 envíos y 1 por minuto
+        const p = await Payment.findOneAndUpdate(
+            {
+                _id: req.params.paymentId, tenantId: req.device.tenantId, branchId: req.device.branchId,
+                status: "pending", provider: "stripe", "stripe.url": { $type: "string" }, "stripe.expiresAt": { $gt: now },
+                "stripe.emailSends": { $lt: PAY_LINK_MAX_SENDS },
+                $or: [{ "stripe.emailedAt": null }, { "stripe.emailedAt": { $lt: new Date(now - 60_000) } }],
+            },
+            { $inc: { "stripe.emailSends": 1 }, $set: { "stripe.emailedAt": now }, $push: { events: { type: "emailed", at: now, note: `${maskEmail(email)} · ${String(req.staff.name).slice(0, 60)}` } } },
+            { returnDocument: "after" }
+        ).lean()
+        if (!p) {
+            const cur = await Payment.findOne({ _id: req.params.paymentId, tenantId: req.device.tenantId, branchId: req.device.branchId }).select("status stripe.emailSends stripe.emailedAt stripe.expiresAt").lean()
+            if (!cur) return res.status(404).json({ code: "NOT_FOUND" })
+            if (cur.status !== "pending" || !(new Date(cur.stripe?.expiresAt) > now)) return res.status(409).json({ code: "NOT_PENDING" })
+            if ((cur.stripe?.emailSends || 0) >= PAY_LINK_MAX_SENDS) return res.status(409).json({ code: "TOO_MANY_EMAILS" })
+            return res.status(429).json({ code: "WAIT_A_MINUTE" })
+        }
+        if (!STRIPE_LINK.test(p.stripe.url)) return res.status(409).json({ code: "NOT_PENDING" })
+        reserved = p._id
+
+        const branch = await Branch.findOne({ _id: req.device.branchId, tenantId: req.device.tenantId }).select("name timezone").lean()
+        const lang = pickLanguage(req.restaurant?.language)
+        const t = PAY_LINK_TEXTS[lang] || PAY_LINK_TEXTS.es
+        const restaurant = oneLine(req.restaurant?.name, 120) || "Restaurante"
+        const place = [restaurant, oneLine(branch?.name, 80)].filter(Boolean).join(" · ")
+        const currency = ["EUR", "CHF", "ARS"].includes(p.currency) ? p.currency : "EUR"
+        const money = (c) => new Intl.NumberFormat(LOCALES[lang], { style: "currency", currency }).format(c / 100)
+        const total = p.amountCents + (p.tipCents || 0)
+        const expires = new Date(p.stripe.expiresAt)
+        let when
+        try { when = new Intl.DateTimeFormat(LOCALES[lang], { dateStyle: "long", timeStyle: "short", timeZone: branch?.timezone || "UTC" }).format(expires) }
+        catch { when = new Intl.DateTimeFormat(LOCALES[lang], { dateStyle: "long", timeStyle: "short" }).format(expires) }
+        const body2 = `
+    <tr><td class="dd-pad dd-h1" style="padding:40px 44px 8px;">
+      ${label("01", t.label)}
+      ${title(t.title)}
+    </td></tr>
+    <tr><td class="dd-pad" style="padding:24px 44px 8px;">
+      ${paragraph(escapeHtml(t.text(restaurant)))}
+      ${paragraph(`<b style="color:${C.white};">${escapeHtml(t.total)}: ${escapeHtml(money(total))}</b>${p.tipCents ? ` · ${escapeHtml(t.tip)} ${escapeHtml(money(p.tipCents))}` : ""}`)}
+    </td></tr>
+    <tr><td class="dd-pad" style="padding:16px 44px 8px;">
+      ${lineButton(p.stripe.url, t.button(money(total)))}
+    </td></tr>
+    <tr><td class="dd-pad" style="padding:20px 44px 32px;">
+      ${paragraph(escapeHtml(t.expires(when)), C.faint)}
+      ${paragraph(escapeHtml(t.note), C.faint)}
+    </td></tr>`
+        const subject = singleLine(t.subject(restaurant))
+        await transporter.sendMail({
+            from: { name: restaurant.replace(/["<>]/g, "").slice(0, 60), address: EMAIL_FROM },
+            to: email,
+            subject,
+            html: layout({ lang, docTitle: subject, preheader: t.button(money(total)), body: body2, footNote: escapeHtml(t.note), brand: escapeHtml(restaurant), footLine: `${escapeHtml(place)} · Stripe` }),
+            text: [t.title, "", t.text(restaurant), "", `${t.total}: ${money(total)}`, "", p.stripe.url, "", t.expires(when), "", t.note].join("\n"),
+        })
+        reserved = null
+        console.info(`Cobro por mail · enviado · ${p._id} · ${maskEmail(email)} · por ${req.staff.name}`)
+        return res.status(200).json({ ok: true, sentTo: maskEmail(email), sends: p.stripe.emailSends, left: PAY_LINK_MAX_SENDS - p.stripe.emailSends })
+    } catch (error) {
+        // El mail no salió: se devuelve el envío reservado (el cooldown queda, para no martillar el SMTP)
+        if (reserved) await require("../models/PaymentSchema").updateOne({ _id: reserved, "stripe.emailSends": { $gt: 0 } }, { $inc: { "stripe.emailSends": -1 } }).catch(() => {})
+        console.error("❌ [mail] Error enviando enlace de pago:", error?.code, error?.responseCode, esProduccion ? "" : error?.message)
+        return res.status(502).json({ code: "MAIL_FAILED" })
+    }
+})
+
 module.exports = contactRouter
 // Se cuelga del router (que sigue siendo una función) para que app.use() lo acepte
 module.exports.sendVerificationEmail = sendVerificationEmail

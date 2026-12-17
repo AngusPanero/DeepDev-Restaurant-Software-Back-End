@@ -58,7 +58,10 @@ const cashRouter = require("./routes/cashRouter")
 // Pedidos online (archivos propios: sin el módulo "pedidos_online" responden 404)
 const onlineRouter = require("./routes/onlineRouter")
 const stripeRouterOnline = require("./routes/stripeRouterOnline")
-const driverRouter = require("./routes/driverRouter") // reparto de pedidos online (módulo "delivery")
+const driverRouter = require("./routes/driverRouter")
+const googleAuthRouter = require("./routes/googleAuth")
+const driveRouter = require("./routes/drive")
+const meetingRouter = require("./routes/meetings")
 const loyaltyJobs = require("./jobs/loyaltyJobs")
 const { statusRoute, maintenanceGuard } = require("./middleware/maintenance")
 
@@ -114,6 +117,9 @@ app.use(cors({
 app.post("/stripe/webhook", ...stripeRouter.webhook)
 app.post("/stripe/webhook-online", ...stripeRouterOnline.webhook) // pedidos online: endpoint y secret propios
 
+/*ART SYSTEM: Drive va antes del express.json global (trae su propio límite por ruta, 10 MB para guardar un Word)*/
+app.use("/api/google/drive", cookieParser(), driveRouter)
+
 // Express 5 ya trae el parser de JSON: body-parser no hace falta.
 // En /device se guarda además el body crudo: la firma del equipo se verifica
 // sobre los bytes exactos que mandó, no sobre el JSON ya re-armado.
@@ -121,6 +127,7 @@ app.use(express.json({
     limit: "100kb",
     verify: (req, _res, buf) => { if (req.url.startsWith("/device/")) req.rawBody = Buffer.from(buf) },
 }))
+
 app.use(cookieParser())
 
 // Health check de Render (Settings → Health Check Path: /api/status)
@@ -147,6 +154,10 @@ app.use(cashRouter)
 app.use(onlineRouter)
 app.use(stripeRouterOnline)
 app.use(driverRouter)
+
+/*ART SYSTEM*/
+app.use("/api/google/meetings", meetingRouter);
+app.use("/api/google", googleAuthRouter);
 
 app.use((req, res) => {
     res.status(404).json({ code: "NOT_FOUND" })

@@ -91,6 +91,9 @@ const PaymentSchema = new mongoose.Schema(
             failedAttempts:    { type: Number, default: 0, min: 0 },
             disputed:          { type: Boolean, default: false },
             syncedAt:          { type: Date, default: null }, // última vez que se le preguntó a Stripe
+            via:               { type: String, enum: ["qr", "email"], default: "qr" }, // QR en el local o enlace por mail
+            emailSends:        { type: Number, default: 0, min: 0, max: 5 },           // cuántas veces se mandó el enlace
+            emailedAt:         { type: Date, default: null },
         },
 
         applied:          { type: Boolean, default: false }, // ya sumado a la cuenta de la mesa

@@ -66,6 +66,7 @@ const MAX_REFUNDS = 20
 const TABLE_TIP_WINDOW_MS = 24 * 60 * 60 * 1000 // propina en mesa: hasta 24 h después de cerrar
 const { MAX_TABLE_TIPS } = Sale
 const QR_MINUTES = 31        // Stripe exige al menos 30 min de vida para una sesión de Checkout
+const EMAIL_LINK_MINUTES = 23 * 60 // enlace por mail (pedido por teléfono): Stripe permite hasta 24 h
 const SYNC_EVERY_MS = 4000   // preguntarle a Stripe por un QR como mucho cada 4 s
 const MIN_CHARGE = { EUR: 50, CHF: 50 } // mínimos de Stripe (ARS lo valida Stripe)
 const EVENT_KEEP_DAYS = 90
@@ -122,6 +123,7 @@ function paymentOut(p) {
         lastError: p.status === "pending" || p.status === "failed" ? p.stripe?.lastError ?? null : null,
         // El link del QR solo mientras se puede pagar
         qr: p.status === "pending" && p.stripe?.url ? { url: p.stripe.url, expiresAt: p.stripe.expiresAt } : null,
+        via: p.stripe?.via || "qr", emailSends: p.stripe?.emailSends || 0, emailedAt: p.stripe?.emailedAt || null,
         refunds: (p.refunds || []).map((r) => ({
             id: String(r._id), amountCents: r.amountCents, reason: r.reason, note: r.note || "", status: r.status,
             by: r.by?.name ?? "", at: r.at, doneAt: r.doneAt ?? null,
@@ -264,10 +266,14 @@ async function refreshFromStripe(payment, force = false) {
     return Payment.findById(payment._id).lean()
 }
 
-// Mesas con QR pendiente vencido (webhook perdido): se resuelven al consultar la mesa
+// Cobros de Stripe pendientes de la mesa (webhook perdido o demorado): se resuelven al consultar la mesa.
+// Vencidos: se pregunta siempre. Vigentes (QR o enlace por mail, que puede pagarse horas después
+// sin que nadie tenga abierta la pantalla del QR): como mucho cada SYNC_EVERY_MS por cobro.
 async function reconcileSession(sessionId) {
-    const stale = await Payment.find({ sessionId, status: "pending", "stripe.expiresAt": { $lt: new Date() } }).limit(5).lean()
-    for (const p of stale) await refreshFromStripe(p, true)
+    const now = new Date()
+    const pending = await Payment.find({ sessionId, status: "pending", provider: "stripe", "stripe.checkoutSessionId": { $type: "string" } })
+        .sort({ createdAt: -1 }).limit(5).lean()
+    for (const p of pending) await refreshFromStripe(p, !(new Date(p.stripe?.expiresAt) > now))
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -565,12 +571,14 @@ const qrSchema = z.strictObject({
     amountCents: z.number().int().min(1).max(MAX_CENTS),
     tipCents: z.number().int().min(0).max(MAX_TIP_CENTS).default(0),
     pin: pinSchema,
+    // email: el mismo cobro de Stripe, pero el enlace se manda por mail (contactRouter) y dura más
+    via: z.enum(["qr", "email"]).default("qr"),
 })
 stripeRouter.post("/device/tables/:tableKey/payments/qr", ...guards, validTable, async (req, res) => {
     if (!stripeEnabled()) return res.status(503).json({ code: "STRIPE_DISABLED" })
     const parsed = qrSchema.safeParse(req.body)
     if (!parsed.success) return bad(res)
-    const { clientOpId, amountCents, tipCents, pin } = parsed.data
+    const { clientOpId, amountCents, tipCents, pin, via } = parsed.data
     const currency = serverCurrency()
     try {
         const session = await TableSession.findOne({ ...scope(req), tableKey: req.params.tableKey, status: "open" }).lean()
@@ -600,7 +608,8 @@ stripeRouter.post("/device/tables/:tableKey/payments/qr", ...guards, validTable,
                 ...scope(req), sessionId: session._id, tableKey: session.tableKey, tableLabel: session.tableLabel,
                 method: "qr", provider: "stripe", status: "pending", currency, amountCents, tipCents, reserved: true,
                 clientOpId, createdBy: who(req), deviceId: req.device._id,
-                events: [{ type: "created", at: new Date(), note: `QR por ${req.staff.name}` }],
+                stripe: { via },
+                events: [{ type: "created", at: new Date(), note: `${via === "email" ? "Enlace por mail" : "QR"} por ${req.staff.name}` }],
             })
         } catch (error) {
             await TableSession.updateOne({ _id: session._id, pendingCents: { $gte: amountCents } }, { $inc: { pendingCents: -amountCents } })
@@ -620,7 +629,7 @@ stripeRouter.post("/device/tables/:tableKey/payments/qr", ...guards, validTable,
                 mode: "payment", line_items: lineItems, submit_type: "pay", locale: "auto",
                 client_reference_id: String(payment._id), metadata: meta,
                 payment_intent_data: { metadata: meta, description: `Mesa ${session.tableLabel}` },
-                expires_at: Math.floor(Date.now() / 1000) + QR_MINUTES * 60,
+                expires_at: Math.floor(Date.now() / 1000) + (via === "email" ? EMAIL_LINK_MINUTES : QR_MINUTES) * 60,
                 success_url: `${front}/pago?estado=ok`,
                 cancel_url: `${front}/pago?estado=cancelado`,
             }, { idempotencyKey: `qr-${payment._id}` })

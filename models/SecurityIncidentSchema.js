@@ -4,8 +4,8 @@ const mongoose = require("mongoose");
 // Nunca se guarda el token ni la contraseña: solo datos para identificar al autor.
 // Para sumar otra zona protegida en el futuro, agregala a los dos enum
 // (y a PROTECTED_ZONES en authRouter).
-const ZONES = ["admin", "superadmin"];
-const TYPES = ["unauthorized-admin-access", "unauthorized-superadmin-access"];
+const ZONES = ["admin", "superadmin", "sistema"];
+const TYPES = ["unauthorized-admin-access", "unauthorized-superadmin-access", "unauthorized-sistema-access"];
 const RETENTION_SECONDS = 60 * 60 * 24 * 365; // 1 año (RGPD: no se guardan para siempre)
 
 const SecurityIncidentSchema = new mongoose.Schema(
@@ -32,7 +32,7 @@ const SecurityIncidentSchema = new mongoose.Schema(
         // ── Qué intentó ──────────────────────────────────────────────────────
         method:        { type: String, default: null },
         endpoint:      { type: String, default: null }, // endpoint que lo detectó
-        attemptedPath: { type: String, default: null }, // ruta del front (/superadmin)
+        attemptedPath: { type: String, default: null }, // ruta del front (/superadmin, /sistema)
         attemptedTab:  { type: String, default: null },
 
         // ── Qué decía su token firmado (la verdad del servidor) ──────────────
